@@ -117,22 +117,8 @@ jobs:
     strategy:
       matrix:
         include:
-          # Check Stock builds
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            project: check_stock
-            artifact_name: d2d_automations
-            asset_name: d2d_automations-linux-amd64
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            project: check_stock
-            artifact_name: d2d_automations.exe
-            asset_name: d2d_automations-windows-amd64.exe
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            project: check_stock
-            artifact_name: d2d_automations
-            asset_name: d2d_automations-macos-arm64
+          # check_stock has no desktop downloads any more (retired after the
+          # cutover, 2026-11-28): it ships as the check_stock_server image below.
           # Accounting builds
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu

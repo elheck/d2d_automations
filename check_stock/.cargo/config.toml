@@ -1,6 +1,3 @@
-[target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
-
 # TypeScript types for the web UI, generated from the server's API structs by
 # ts-rs during `cargo test` (CI fails if the committed files are out of date).
 [env]

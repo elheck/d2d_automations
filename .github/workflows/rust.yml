@@ -119,16 +119,7 @@ jobs:
         sudo apt-get update
         sudo apt-get install -y \
           pkg-config \
-          libssl-dev \
-          libfontconfig1-dev \
-          libfreetype6-dev \
-          libxcb1-dev \
-          libxcb-render0-dev \
-          libxcb-shape0-dev \
-          libxcb-xfixes0-dev \
-          libxkbcommon-dev \
-          libx11-dev \
-          libwayland-dev
+          libssl-dev
     
     - name: Set up Node.js (web UI)
       uses: actions/setup-node@v4
@@ -364,25 +355,22 @@ jobs:
         echo "✅ Clippy lints: PASSED"
         echo "✅ Security audit: PASSED"
 
-  # Builds and tests on the macOS / Windows release platforms on every change,
-  # so platform-only compile errors show up here instead of in the release run.
+  # Builds and tests on the Windows release platform (accounting) on every
+  # change, so platform-only compile errors show up here instead of in the
+  # release run.
   # Same command as the "Run tests before build" step in release.yml.
   release_targets:
     name: Release target (${{ matrix.project }}, ${{ matrix.target }})
     needs: changes
-    if: needs.changes.outputs.check_stock == 'true' || needs.changes.outputs.accounting == 'true'
+    if: needs.changes.outputs.accounting == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            project: check_stock
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            project: check_stock
+          # check_stock runs only on Linux (Docker) since the desktop app
+          # was retired (2026-11-28).
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             project: accounting

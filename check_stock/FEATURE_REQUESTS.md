@@ -1,6 +1,6 @@
 # Feature Requests
 
-This document contains feature requests for the Check Stock Application.
+Feature requests for check_stock (the web app; the desktop app was retired on 2026-11-28).
 
 
 ## High Priority

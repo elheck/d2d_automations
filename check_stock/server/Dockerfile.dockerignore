@@ -9,7 +9,6 @@
 
 !check_stock/Cargo.toml
 !check_stock/Cargo.lock
-!check_stock/src
 !check_stock/core/Cargo.toml
 !check_stock/core/src
 !check_stock/server/Cargo.toml

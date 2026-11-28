@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Early warning for compile errors that only show up on the macOS / Windows
-# release builds, without leaving Linux.
+# Early warning for compile errors that only show up on the Windows release
+# build (accounting), without leaving Linux.
 #
 # Runs `cargo check --target <release target> --keep-going` for every
 # non-Linux entry of the release build matrix (.github/workflows/release.yml).
@@ -14,7 +14,7 @@
 # machines in the `release_targets` job of the Rust CI workflow.
 #
 # Usage: ./check_release_targets.sh            (all projects)
-#        ./check_release_targets.sh check_stock
+#        ./check_release_targets.sh accounting
 
 set -uo pipefail
 
@@ -27,9 +27,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # project:target pairs, as in the release build matrix (Linux is covered by
 # the normal checks).
+# check_stock is no longer built for them: its desktop app was retired after
+# the cutover (2026-11-28); the server runs on Linux only (Docker).
 TARGETS=(
-    "check_stock:aarch64-apple-darwin"
-    "check_stock:x86_64-pc-windows-msvc"
     "accounting:x86_64-pc-windows-msvc"
 )
 

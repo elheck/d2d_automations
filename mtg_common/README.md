@@ -23,9 +23,11 @@ requests) and `PRICE_GUIDE_URL`.
 
 - `blocking` — enables blocking (non-async) variants of the HTTP clients
   (`scryfall::blocking::*`, `PriceGuide::fetch_blocking`,
-  `InventorySyncClient::*_blocking`, `MtgjsonClient::*_blocking`) for GUI apps that call APIs from worker
-  threads without an async runtime. `check_stock` enables this;
-  `inventory_sync` uses the async variants.
+  `InventorySyncClient::*_blocking`, `MtgjsonClient::*_blocking`) for code
+  that calls APIs from worker threads without an async runtime.
+  `check_stock_core` enables this (its loaders, written for the retired
+  desktop app, run on the server's blocking threads); `inventory_sync` uses
+  the async variants.
 
 ## Async vs blocking
 
