@@ -59,7 +59,8 @@ describe("saving a download", () => {
   it("hands the file to the browser under its name", () => {
     const createUrl = vi.fn(() => "blob:local/1");
     const revokeUrl = vi.fn();
-    vi.stubGlobal("URL", { ...URL, createObjectURL: createUrl, revokeObjectURL: revokeUrl });
+    vi.spyOn(URL, "createObjectURL").mockImplementation(createUrl);
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(revokeUrl);
     const clicked: { download: string; href: string | null }[] = [];
     vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
       clicked.push({ download: this.download, href: this.getAttribute("href") });

@@ -1,10 +1,18 @@
-# Exclude everything except inventory_sync and mtg_common
+# Build context of images without their own <Dockerfile>.dockerignore
+# (inventory_sync/Dockerfile). check_stock's image uses the whitelist
+# check_stock/server/Dockerfile.dockerignore instead.
+# Exclude everything except inventory_sync and mtg_common; build output and
+# data files at any depth.
 .git
 .github
 check_stock
 accounting
-target
-*.md
-*.db
-*.sqlite
-*.csv
+**/target
+**/*.md
+**/*.db
+**/*.db-*
+**/*.sqlite
+**/*.csv
+**/*.bak
+**/.env
+**/*.env

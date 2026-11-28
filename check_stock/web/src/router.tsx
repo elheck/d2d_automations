@@ -2,30 +2,41 @@
 // layout, which sends visitors without a session to the login page.
 
 import { createRootRoute, createRoute, createRouter, Outlet, type RouterHistory } from "@tanstack/react-router";
+import { lazy, type ComponentType } from "react";
 import { AppLayout } from "./components/AppLayout";
 import { RequirePermission } from "./components/RequirePermission";
-import { AccountPage } from "./pages/AccountPage";
-import { AuditPage } from "./pages/AuditPage";
-import { BuyHelperPage } from "./pages/BuyHelperPage";
 import { HomePage } from "./pages/HomePage";
 import { LoginPage } from "./pages/LoginPage";
-import { MispricingPage } from "./pages/MispricingPage";
-import { MoversPage } from "./pages/MoversPage";
 import { NotFoundPage } from "./pages/NotFoundPage";
-import { PreconEvPage } from "./pages/PreconEvPage";
-import { PreconProductPage } from "./pages/PreconProductPage";
-import { BinAnalysisPage } from "./pages/BinAnalysisPage";
-import { BulkLotsPage } from "./pages/BulkLotsPage";
-import { RepricingPage } from "./pages/RepricingPage";
-import { BinMovesPage } from "./pages/BinMovesPage";
-import { InventoryImportPage } from "./pages/InventoryImportPage";
-import { PickingPage } from "./pages/PickingPage";
-import { RestockPage } from "./pages/RestockPage";
-import { SearchPage } from "./pages/SearchPage";
-import { StockAnalysisPage } from "./pages/StockAnalysisPage";
-import { StockCheckerPage } from "./pages/StockCheckerPage";
-import { SinglesPage } from "./pages/SinglesPage";
-import { UsersPage } from "./pages/UsersPage";
+
+/**
+ * A page loaded on its first visit, as its own file: the start and login
+ * pages stay in the main bundle, every other page comes when it is opened
+ * (the app layout shows "Loading…" meanwhile).
+ */
+function page<K extends string>(load: () => Promise<{ [P in K]: ComponentType }>, name: K) {
+  return lazy(() => load().then((module) => ({ default: module[name] })));
+}
+
+const AccountPage = page(() => import("./pages/AccountPage"), "AccountPage");
+const AuditPage = page(() => import("./pages/AuditPage"), "AuditPage");
+const BuyHelperPage = page(() => import("./pages/BuyHelperPage"), "BuyHelperPage");
+const MispricingPage = page(() => import("./pages/MispricingPage"), "MispricingPage");
+const MoversPage = page(() => import("./pages/MoversPage"), "MoversPage");
+const PreconEvPage = page(() => import("./pages/PreconEvPage"), "PreconEvPage");
+const PreconProductPage = page(() => import("./pages/PreconProductPage"), "PreconProductPage");
+const BinAnalysisPage = page(() => import("./pages/BinAnalysisPage"), "BinAnalysisPage");
+const BulkLotsPage = page(() => import("./pages/BulkLotsPage"), "BulkLotsPage");
+const RepricingPage = page(() => import("./pages/RepricingPage"), "RepricingPage");
+const BinMovesPage = page(() => import("./pages/BinMovesPage"), "BinMovesPage");
+const InventoryImportPage = page(() => import("./pages/InventoryImportPage"), "InventoryImportPage");
+const PickingPage = page(() => import("./pages/PickingPage"), "PickingPage");
+const RestockPage = page(() => import("./pages/RestockPage"), "RestockPage");
+const SearchPage = page(() => import("./pages/SearchPage"), "SearchPage");
+const StockAnalysisPage = page(() => import("./pages/StockAnalysisPage"), "StockAnalysisPage");
+const StockCheckerPage = page(() => import("./pages/StockCheckerPage"), "StockCheckerPage");
+const SinglesPage = page(() => import("./pages/SinglesPage"), "SinglesPage");
+const UsersPage = page(() => import("./pages/UsersPage"), "UsersPage");
 
 /**
  * Where to go after logging in: only paths inside this app (no `//host`,

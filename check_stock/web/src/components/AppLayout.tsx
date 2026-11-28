@@ -2,7 +2,7 @@
 // the user's name, account and logout.
 
 import { Link, Outlet, useLocation, useNavigate } from "@tanstack/react-router";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, Suspense } from "react";
 import { useLogout, useMe } from "../api/queries";
 import { groupIsActive, visibleGroups, type NavGroup } from "../navigation";
 import { InventoryUpdated } from "./InventoryUpdated";
@@ -84,7 +84,9 @@ export function AppLayout() {
       </header>
       <main className="app-main">
         <InventoryUpdated />
-        <Outlet />
+        <Suspense fallback={<p className="muted page-loading">Loading…</p>}>
+          <Outlet />
+        </Suspense>
       </main>
     </div>
   );

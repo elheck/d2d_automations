@@ -254,7 +254,8 @@ describe("bulk lots", () => {
       "POST /api/bulk-lots/finish": { body: { id: 7, name: "4 Commons", copies: 3, price: 2, data_version: 12 } },
       "GET /api/bulk-lots/7/csv": { body: "csv" },
     });
-    vi.stubGlobal("URL", { ...URL, createObjectURL: vi.fn(() => "blob:local/1"), revokeObjectURL: vi.fn() });
+    vi.spyOn(URL, "createObjectURL").mockImplementation(vi.fn(() => "blob:local/1"));
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(vi.fn());
     const names: string[] = [];
     vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
       names.push(this.download);

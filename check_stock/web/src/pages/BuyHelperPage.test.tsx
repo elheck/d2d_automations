@@ -194,8 +194,9 @@ describe("buy helper", () => {
 
   it("downloads the offer as a CSV", async () => {
     const { calls } = server({ "POST /api/buy-helper/export": { body: "csv" } });
-    const created = vi.fn((_blob: Blob) => "blob:local/offer");
-    vi.stubGlobal("URL", { ...URL, createObjectURL: created, revokeObjectURL: vi.fn() });
+    const created = vi.fn((_blob: Blob | MediaSource) => "blob:local/offer");
+    vi.spyOn(URL, "createObjectURL").mockImplementation(created);
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(vi.fn());
     const names: string[] = [];
     vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
       names.push(this.download);

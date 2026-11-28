@@ -1939,3 +1939,8 @@ code {
 .listing-detail__manual .unit-input {
   width: 9rem;
 }
+
+/* Shown while a page loads on its first visit (pages are separate files). */
+.page-loading {
+  padding: 2rem 0;
+}

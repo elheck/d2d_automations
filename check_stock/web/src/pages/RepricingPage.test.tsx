@@ -328,7 +328,8 @@ describe("repricing", () => {
   });
 
   it("the export warns about an old import and a big change, then saves both files", async () => {
-    vi.stubGlobal("URL", { ...URL, createObjectURL: vi.fn(() => "blob:local/1"), revokeObjectURL: vi.fn() });
+    vi.spyOn(URL, "createObjectURL").mockImplementation(vi.fn(() => "blob:local/1"));
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(vi.fn());
     const names: string[] = [];
     vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
       names.push(this.download);
