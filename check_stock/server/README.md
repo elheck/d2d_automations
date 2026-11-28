@@ -48,7 +48,7 @@ curl http://127.0.0.1:8080/api/auth/me -H 'Cookie: __Host-check_stock_session=â€
 check_stock_server serve --data-dir <DIR> [--bind 127.0.0.1:8080] \
     [--allowed-host stock.example.com] [--trusted-proxy 172.18.0.0/16] \
     [--read-connections 4] [--create-empty] \
-    [--inventory-sync-url http://cardscanner.local:3000]
+    [--inventory-sync-url http://heck-tcg-host.local:3000]
 check_stock_server import-desktop --data-dir <DIR> --db <desktop inventory.db> [--refresh | --replace] [--ruleset <repricing_ruleset.json>]
 check_stock_server create-admin --data-dir <DIR> --username <NAME> [--display-name <NAME>] [--if-none]
 check_stock_server reset-password --data-dir <DIR> --username <NAME>
@@ -62,7 +62,7 @@ check_stock_server health [--bind 127.0.0.1:8080]   # exit code 0 when the runni
 | `--bind` | `CHECK_STOCK_BIND` | Listen address; default `127.0.0.1:8080`. Any other address makes the server reachable from other machines. |
 | `--allowed-host` | `CHECK_STOCK_ALLOWED_HOSTS` (comma-separated) | Extra host names to answer; `localhost`, `127.0.0.1`, `[::1]` always work |
 | `--trusted-proxy` | `CHECK_STOCK_TRUSTED_PROXIES` (comma-separated) | Proxies (Caddy) whose `X-Forwarded-For` names the real client, as IPs or CIDR ranges. Without it the header is ignored. |
-| `--inventory-sync-url` | `CHECK_STOCK_INVENTORY_SYNC_URL` | The inventory_sync price tracker (Cardmarket prices). `http`/`https` with a host only: no user name, path, query or fragment. Without it pages show no Cardmarket prices. `dev.sh` passes `http://cardscanner.local:3000` (`DEV_INVENTORY_SYNC_URL`, empty = none). |
+| `--inventory-sync-url` | `CHECK_STOCK_INVENTORY_SYNC_URL` | The inventory_sync price tracker (Cardmarket prices). `http`/`https` with a host only: no user name, path, query or fragment. Without it pages show no Cardmarket prices. `dev.sh` passes `http://heck-tcg-host.local:3000` (`DEV_INVENTORY_SYNC_URL`, empty = none). |
 | `--create-empty` | | Start with an empty database if none exists (otherwise the server refuses, so a forgotten import is noticed) |
 | `--refresh` | | `import-desktop`: swap only the desktop data of an existing database; users, sessions and the audit log stay |
 | `--replace` | | `import-desktop`: replace the whole database file |

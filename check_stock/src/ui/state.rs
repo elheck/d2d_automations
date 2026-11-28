@@ -246,7 +246,7 @@ impl Default for AppState {
             output_window_content: String::new(),
             output_window_title: String::new(),
             discount_percent: 10.0,
-            inventory_sync_url: "http://cardscanner.local:3000".to_string(),
+            inventory_sync_url: "http://heck-tcg-host.local:3000".to_string(),
             inventory_sync_status: ConnectionStatus::Unchecked,
             inventory_health_rx: None,
             sync_guard: None,

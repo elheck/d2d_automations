@@ -106,7 +106,7 @@ pub fn cache_root_in(data_dir: &Path) -> PathBuf {
 pub fn parse_service_url(raw: &str) -> Result<String, String> {
     let bad = |why: &str| Err(format!("not a valid service URL {raw:?}: {why}"));
     let Ok(url) = reqwest::Url::parse(raw) else {
-        return bad("expected e.g. http://cardscanner.local:3000");
+        return bad("expected e.g. http://heck-tcg-host.local:3000");
     };
     if !matches!(url.scheme(), "http" | "https") {
         return bad("only http and https are allowed");

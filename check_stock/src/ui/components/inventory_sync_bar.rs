@@ -56,7 +56,7 @@ impl InventorySyncBar {
                 );
 
                 let te = egui::TextEdit::singleline(&mut app_state.inventory_sync_url)
-                    .hint_text("http://cardscanner.local:3000")
+                    .hint_text("http://heck-tcg-host.local:3000")
                     .desired_width(260.0);
                 ui.add(te);
 

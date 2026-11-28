@@ -93,7 +93,7 @@ pub struct ServeArgs {
     pub trusted_proxies: Vec<String>,
 
     /// Base URL of the inventory_sync price tracker, e.g.
-    /// `http://cardscanner.local:3000`. Without it pages show no Cardmarket
+    /// `http://heck-tcg-host.local:3000`. Without it pages show no Cardmarket
     /// prices.
     #[arg(long, env = "CHECK_STOCK_INVENTORY_SYNC_URL")]
     pub inventory_sync_url: Option<String>,

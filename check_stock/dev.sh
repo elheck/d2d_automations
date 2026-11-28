@@ -22,7 +22,7 @@
 #   DEV_PORT      port (default: 8080)
 #   DEV_ADMIN     login name of the local admin (default: your user name)
 #   DEV_INVENTORY_SYNC_URL  price tracker for Cardmarket prices
-#                 (default: http://cardscanner.local:3000, like the desktop
+#                 (default: http://heck-tcg-host.local:3000, like the desktop
 #                 app; empty = no prices)
 #
 # Needs Rust and Node.js 24 (web/.nvmrc). Both servers only listen on this
@@ -38,7 +38,7 @@ DESKTOP_RULESET="${DESKTOP_RULESET:-${XDG_CONFIG_HOME:-$HOME/.config}/d2d_automa
 DATA_DIR="${DEV_DATA_DIR:-dev-data}"
 PORT="${DEV_PORT:-8080}"
 ADMIN="${DEV_ADMIN:-${USER:-admin}}"
-INVENTORY_SYNC_URL="${DEV_INVENTORY_SYNC_URL-http://cardscanner.local:3000}"
+INVENTORY_SYNC_URL="${DEV_INVENTORY_SYNC_URL-http://heck-tcg-host.local:3000}"
 
 usage() {
     # The comment block at the top of this file, without the '#'.
