@@ -17,6 +17,7 @@ export const ACTION_LABELS: Record<string, string> = {
   "user.deleted": "User deleted",
   "import.desktop": "Desktop data imported",
   "import.refresh": "Desktop data refreshed",
+  "server.cutover": "Became the real database (move from the desktop app)",
   "settings.changed": "Settings changed",
   "inventory.imported": "Inventory imported",
   "inventory.import_forced": "Blocked inventory import forced",

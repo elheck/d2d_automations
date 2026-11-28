@@ -753,3 +753,257 @@ fn a_bad_ruleset_file_is_refused() {
     ));
     assert!(!inventory_db_in(empty.path()).path().exists());
 }
+
+// ── cutover: the desktop copy becomes the real database ─────────────────────
+
+fn backups_of(dir: &Path, kind: &str) -> Vec<String> {
+    let prefix = format!("inventory.db.{kind}-");
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.starts_with(&prefix))
+        .collect();
+    names.sort();
+    names
+}
+
+fn cutover_meta(path: &Path) -> Option<String> {
+    migrations::get_meta(&Connection::open(path).unwrap(), META_CUTOVER_AT).unwrap()
+}
+
+#[test]
+fn cutover_keeps_everything_and_marks_the_database_real() {
+    let desktop = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let user = server_db_with_user(data.path(), desktop.path(), 3);
+    let target = inventory_db_in(data.path()).path().to_path_buf();
+    let (hash_before, taken_at) = {
+        let conn = Connection::open(&target).unwrap();
+        server_import_state(&conn, user);
+        let token = crate::sessions::SessionToken::generate().unwrap();
+        crate::sessions::create(&conn, &token, user, Some("test"), chrono::Utc::now()).unwrap();
+        let hash: String = conn
+            .query_row(
+                "SELECT password_hash FROM srv_users WHERE id = ?1",
+                [user],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (
+            hash,
+            migrations::get_meta(&conn, META_COPY_TAKEN_AT)
+                .unwrap()
+                .unwrap(),
+        )
+    };
+
+    let report = cutover(data.path()).unwrap();
+    assert_eq!(report.users, ["aron"]);
+    assert_eq!(report.inventory_rows, 3);
+    assert_eq!(report.copy_taken_at, taken_at);
+    assert_eq!(
+        report.newest_data,
+        Some((
+            "Magic".into(),
+            "2026-03-01T10:00:00Z".into(),
+            "import".into()
+        ))
+    );
+    assert_eq!(cutover_meta(&target), Some(report.at.clone()));
+
+    let conn = Connection::open(&target).unwrap();
+    let hash_after: String = conn
+        .query_row(
+            "SELECT password_hash FROM srv_users WHERE id = ?1",
+            [user],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(hash_after, hash_before, "the account stays as it is");
+    assert_eq!(
+        count(&conn, "srv_user_permissions"),
+        crate::permissions::Permission::ALL.len() as i64
+    );
+    assert_eq!(
+        count(&conn, "srv_sessions"),
+        1,
+        "logged-in users stay logged in"
+    );
+    assert_eq!(
+        count(&conn, "srv_inventory_files"),
+        1,
+        "the server's import stays"
+    );
+    assert_eq!(count(&conn, "srv_pending_imports"), 1);
+    assert_eq!(rows(&target), 3);
+    let entry = &crate::audit::list(&conn, None, 1).unwrap()[0];
+    assert_eq!(
+        (entry.action.as_str(), entry.actor.as_str()),
+        ("server.cutover", "cli")
+    );
+    assert_eq!(entry.details["users"], 1);
+    assert_eq!(entry.details["newest_data"]["kind"], "import");
+
+    // The backup is the database as it was: no cutover yet.
+    assert_eq!(
+        report.kept_as.file_name().unwrap().to_string_lossy(),
+        backups_of(data.path(), BEFORE_CUTOVER)[0]
+    );
+    assert_eq!(cutover_meta(&report.kept_as), None);
+    assert_eq!(rows(&report.kept_as), 3);
+}
+
+#[test]
+fn cutover_happens_only_once() {
+    let desktop = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    server_db_with_user(data.path(), desktop.path(), 1);
+    let first = cutover(data.path()).unwrap();
+    let again = cutover(data.path());
+    assert!(
+        matches!(&again, Err(ImportError::AlreadyCutOver(at)) if *at == first.at),
+        "{again:?}"
+    );
+    assert_eq!(
+        backups_of(data.path(), BEFORE_CUTOVER).len(),
+        1,
+        "no backup for a refused cutover"
+    );
+    assert!(again
+        .unwrap_err()
+        .to_string()
+        .contains("nothing was changed"));
+}
+
+#[test]
+fn cutover_needs_a_desktop_copy() {
+    let data = tempfile::tempdir().unwrap();
+    let missing = cutover(data.path());
+    assert!(
+        matches!(missing, Err(ImportError::NoDatabase(_))),
+        "{missing:?}"
+    );
+    assert!(!inventory_db_in(data.path()).path().exists());
+
+    // A server that started empty (`serve --create-empty`) has no copy.
+    drop(open_writer(&inventory_db_in(data.path())).unwrap());
+    let empty = cutover(data.path());
+    assert!(
+        matches!(empty, Err(ImportError::NotADesktopCopy(_))),
+        "{empty:?}"
+    );
+    assert_eq!(cutover_meta(inventory_db_in(data.path()).path()), None);
+    assert!(backups_of(data.path(), BEFORE_CUTOVER).is_empty());
+}
+
+#[test]
+fn cutover_refuses_while_the_server_runs() {
+    let desktop = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    server_db_with_user(data.path(), desktop.path(), 1);
+    let _server = DataDirLock::acquire(data.path()).unwrap();
+    assert!(matches!(
+        cutover(data.path()),
+        Err(ImportError::Lock(LockError::InUse(_)))
+    ));
+    assert_eq!(cutover_meta(inventory_db_in(data.path()).path()), None);
+}
+
+#[test]
+fn cutover_refuses_a_damaged_database() {
+    let desktop = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    server_db_with_user(data.path(), desktop.path(), 400);
+    let target = inventory_db_in(data.path()).path().to_path_buf();
+    let mut bytes = std::fs::read(&target).unwrap();
+    let page = 4096;
+    assert!(bytes.len() > 4 * page, "test database needs several pages");
+    let start = bytes.len() / page / 2 * page;
+    bytes[start..start + page].fill(0xA5);
+    std::fs::write(&target, bytes).unwrap();
+
+    let result = cutover(data.path());
+    assert!(
+        matches!(
+            result,
+            Err(ImportError::Damaged(_) | ImportError::Sqlite(_))
+        ),
+        "{result:?}"
+    );
+    assert!(backups_of(data.path(), BEFORE_CUTOVER).is_empty());
+}
+
+#[test]
+fn after_the_cutover_the_desktop_data_never_overwrites_the_database() {
+    let old_desktop = tempfile::tempdir().unwrap();
+    let new_desktop = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    server_db_with_user(data.path(), old_desktop.path(), 2);
+    cutover(data.path()).unwrap();
+    let target = inventory_db_in(data.path()).path().to_path_buf();
+    let source = desktop_db(new_desktop.path(), 7);
+
+    for result in [
+        import_desktop(&source, data.path(), true),
+        refresh_desktop(&source, data.path()),
+    ] {
+        let err = result.unwrap_err();
+        assert!(matches!(err, ImportError::RealDatabase(..)), "{err:?}");
+        assert!(err.to_string().contains("restore-inventory"), "{err}");
+    }
+    // Without --replace the old message still says what to pass.
+    assert!(matches!(
+        import_desktop(&source, data.path(), false),
+        Err(ImportError::TargetExists(_))
+    ));
+    assert_eq!(rows(&target), 2, "nothing was imported");
+    assert!(
+        backups_of(data.path(), REPLACED).is_empty(),
+        "nothing was replaced"
+    );
+    assert!(
+        leftovers(data.path()).is_empty(),
+        "{:?}",
+        leftovers(data.path())
+    );
+}
+
+#[test]
+fn after_the_cutover_only_server_backups_are_restored() {
+    let desktop = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    server_db_with_user(data.path(), desktop.path(), 2);
+    let report = cutover(data.path()).unwrap();
+    let target = inventory_db_in(data.path()).path().to_path_buf();
+
+    let other = tempfile::tempdir().unwrap();
+    let desktop_file = desktop_db(other.path(), 5);
+    let refused = restore_inventory(&desktop_file, data.path());
+    assert!(
+        matches!(refused, Err(ImportError::NotAServerBackup(_))),
+        "{refused:?}"
+    );
+    assert_eq!(rows(&target), 2);
+    assert!(backups_of(data.path(), REPLACED).is_empty());
+
+    // A backup of the server database (here: the one taken at the cutover)
+    // still works, and the database stays the real one.
+    Connection::open(&target)
+        .unwrap()
+        .execute("DELETE FROM inventory_cards", [])
+        .unwrap();
+    restore_inventory(&report.kept_as, data.path()).unwrap();
+    assert_eq!(rows(&target), 2);
+    assert_eq!(cutover_meta(&target), Some(report.at));
+}
+
+#[test]
+fn before_the_cutover_a_desktop_file_can_still_be_restored() {
+    let desktop = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    server_db_with_user(data.path(), desktop.path(), 2);
+    let other = tempfile::tempdir().unwrap();
+    let desktop_file = desktop_db(other.path(), 5);
+    restore_inventory(&desktop_file, data.path()).unwrap();
+    assert_eq!(rows(inventory_db_in(data.path()).path()), 5);
+}

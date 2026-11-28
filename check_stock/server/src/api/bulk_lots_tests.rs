@@ -649,3 +649,64 @@ async fn without_a_backup_no_lot_is_recorded() {
     let (_, still) = call(&router, &seller, Method::GET, "/api/bulk-lots/draft", None).await;
     assert!(still.is_object(), "the draft is kept to try again");
 }
+
+/// Parity (Phase 5): the Powertools CSV equals core's for the fixture's
+/// cards in the lot.
+#[tokio::test]
+async fn the_powertools_csv_equals_cores_csv_for_the_fixture() {
+    use check_stock_core::bulk_lot::powertools_csv;
+    let app = TestApp::new();
+    app.state
+        .db
+        .write(|conn| {
+            let cards = crate::bins::tests::parity_cards();
+            sync_inventory_on_conn(conn, &cards, DEFAULT_CATEGORY, "2025-01-01")?;
+            Ok(keep_file(conn, &crate::bins::tests::parity_csv()))
+        })
+        .await
+        .unwrap();
+    let (router, cookie) = user(&app, "seller", &ALL).await;
+    let mut lot = spec(10);
+    lot["rarities"] = json!(["common", "uncommon"]);
+    lot["foil"] = json!("any");
+    lot["exclude_basic_lands"] = json!(false);
+    lot["max_price"] = json!(5.0);
+    lot["max_copies_per_name"] = json!(4);
+    let (status, made) = call(
+        &router,
+        &cookie,
+        Method::POST,
+        "/api/bulk-lots/draft",
+        Some(json!({ "spec": lot })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    pick_all(&router, &cookie, &made).await;
+    let (status, done) = finish(&router, &cookie).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    let id = done["id"].as_i64().unwrap();
+    let (status, _, csv) = send(
+        &router,
+        request(
+            Method::GET,
+            &format!("/api/bulk-lots/{id}/csv"),
+            None,
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let lines: Vec<(check_stock_core::models::Card, i64)> = made["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| {
+            (
+                crate::bins::tests::parity_card(l["pile"].as_str().unwrap()),
+                l["copies"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert!(lines.len() >= 5, "{made}");
+    assert_eq!(csv.as_str().unwrap(), powertools_csv(&lines));
+}

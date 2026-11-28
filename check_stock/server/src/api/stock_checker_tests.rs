@@ -200,3 +200,49 @@ async fn without_an_import_there_is_nothing_to_check() {
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"]["code"], "no_import");
 }
+
+/// Parity (Phase 5): the stock-update CSV equals core's for the fixture.
+#[tokio::test]
+async fn the_stock_update_csv_equals_cores_csv_for_the_fixture() {
+    use check_stock_core::card_matching::MatchedCard;
+    use check_stock_core::formatters::format_update_stock_csv;
+    let app = TestApp::new();
+    app.state
+        .db
+        .write(|conn| Ok(keep_file(conn, &crate::bins::tests::parity_csv())))
+        .await
+        .unwrap();
+    let (router, cookie) = checker(&app).await;
+    let cards = crate::bins::tests::parity_cards();
+    let ids = crate::stock::pile_ids(&cards);
+    let picks: Vec<(usize, i64)> = cards
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let q: i64 = c.quantity.parse().ok()?;
+            (q > 0).then_some((i, q.min(2)))
+        })
+        .collect();
+    let items: Vec<Value> = picks
+        .iter()
+        .map(|(i, q)| json!({ "pile": ids[*i], "quantity": q }))
+        .collect();
+    let (status, _, csv) = post(
+        &router,
+        &cookie,
+        "/api/stock-checker/update-csv",
+        json!({ "items": items }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{csv}");
+    let matched: Vec<MatchedCard> = picks
+        .iter()
+        .map(|(i, q)| MatchedCard {
+            card: &cards[*i],
+            quantity: *q as i32,
+            set_name: format!("{} ({})", cards[*i].set, cards[*i].set_code),
+        })
+        .collect();
+    assert_eq!(matched.len(), 9);
+    assert_eq!(csv.as_str().unwrap(), format_update_stock_csv(&matched));
+}

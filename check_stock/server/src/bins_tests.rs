@@ -49,6 +49,31 @@ pub(crate) fn keep_file(conn: &Connection, csv: &str) -> i64 {
     version
 }
 
+/// The parity fixture (`core/tests/fixtures/inventory-report-Magic.csv`): a
+/// Magic export with the awkward cases (commas and quotes, a formula-like
+/// comment and name, foils by `isFoil` and by `finishType` only, a signed
+/// card, a sold-out row, one variant in two bins). The parity tests check
+/// that the server's CSVs equal core's (the desktop app's) for it.
+pub(crate) fn parity_csv() -> String {
+    include_str!("../../core/tests/fixtures/inventory-report-Magic.csv").to_string()
+}
+
+/// The fixture's cards as core reads them (as the desktop app did).
+pub(crate) fn parity_cards() -> Vec<check_stock_core::models::Card> {
+    parse_csv(parity_csv().as_bytes(), 1000).unwrap()
+}
+
+/// The fixture's card behind a pile id.
+pub(crate) fn parity_card(pile: &str) -> check_stock_core::models::Card {
+    let cards = parity_cards();
+    let ids = crate::stock::pile_ids(&cards);
+    let i = ids
+        .iter()
+        .position(|id| id == pile)
+        .unwrap_or_else(|| panic!("{pile} is no pile of the fixture"));
+    cards[i].clone()
+}
+
 fn source(csv: &str, version: i64) -> Source {
     Source::new(
         version,

@@ -12,6 +12,12 @@
 //! `--refresh` instead keeps the existing database and swaps only the
 //! desktop tables (everything not prefixed `srv_`) for the fresh copy's, in
 //! one transaction: users, sessions and the audit log stay.
+//!
+//! `cutover` makes a desktop copy the real database in place (Phase 5):
+//! everything stays, `srv_meta` `cutover.at` is set and the "test copy"
+//! notices end. From then on `import-desktop` refuses to overwrite the
+//! database, and `restore-inventory` only takes backups of the server
+//! database, never a desktop app file.
 
 use crate::audit::{self, action, Actor};
 use crate::config::inventory_db_in;
@@ -65,6 +71,19 @@ pub enum ImportError {
     Corrupt(Vec<String>),
     /// The desktop repricing ruleset (`--ruleset`) cannot be read.
     Ruleset(String),
+    /// `cutover`: there is no database in the data folder.
+    NoDatabase(PathBuf),
+    /// `cutover`: the database was never a copy of the desktop app's.
+    NotADesktopCopy(PathBuf),
+    /// `cutover`: already done (at this time).
+    AlreadyCutOver(String),
+    /// `import-desktop` over the real database (cut over at this time).
+    RealDatabase(PathBuf, String),
+    /// `restore-inventory` after the cutover from a file that is not a
+    /// backup of the server database (e.g. the desktop app's).
+    NotAServerBackup(PathBuf),
+    /// `cutover`: `PRAGMA integrity_check` found problems in the database.
+    Damaged(Vec<String>),
     Lock(LockError),
     Sqlite(rusqlite::Error),
     Migration(MigrationError),
@@ -101,6 +120,31 @@ impl std::fmt::Display for ImportError {
                 messages.join("; ")
             ),
             ImportError::Ruleset(why) => write!(f, "{why}; nothing was imported"),
+            ImportError::NoDatabase(p) => write!(f, "there is no database at {}", p.display()),
+            ImportError::NotADesktopCopy(p) => write!(
+                f,
+                "{} was never a copy of the desktop app's database, so there is nothing to cut over",
+                p.display()
+            ),
+            ImportError::AlreadyCutOver(at) => write!(
+                f,
+                "this database is already the real one (cutover at {at}); nothing was changed"
+            ),
+            ImportError::RealDatabase(p, at) => write!(
+                f,
+                "{} is the real database since the cutover ({at}); importing the desktop app's data would overwrite it, so nothing was imported (to undo a bad inventory import, use restore-inventory)",
+                p.display()
+            ),
+            ImportError::NotAServerBackup(p) => write!(
+                f,
+                "{} is not a backup of the server database (no server tables, e.g. the desktop app's file); after the cutover only server backups can be restored, nothing was changed",
+                p.display()
+            ),
+            ImportError::Damaged(messages) => write!(
+                f,
+                "the database failed the integrity check, nothing was changed: {}",
+                messages.join("; ")
+            ),
             ImportError::Lock(e) => write!(f, "{e}"),
             ImportError::Sqlite(e) => write!(f, "database error: {e}"),
             ImportError::Migration(e) => write!(f, "{e}"),
@@ -152,8 +196,11 @@ pub fn import_desktop(
     replace: bool,
 ) -> Result<ImportReport, ImportError> {
     let (_lock, source, target) = checked_paths(source, data_dir)?;
-    if target.exists() && !replace {
-        return Err(ImportError::TargetExists(target));
+    if target.exists() {
+        if !replace {
+            return Err(ImportError::TargetExists(target));
+        }
+        refuse_real_database(&target)?;
     }
     let snapshot = prepare_snapshot(&source, data_dir)?;
 
@@ -190,6 +237,7 @@ pub fn refresh_desktop(source: &Path, data_dir: &Path) -> Result<ImportReport, I
     if !target.exists() {
         return Err(ImportError::NothingToRefresh(target));
     }
+    refuse_real_database(&target)?;
     let snapshot = prepare_snapshot(&source, data_dir)?;
     let previous_kept_as = backup_current(&target)?;
 
@@ -301,6 +349,9 @@ pub fn restore_inventory(backup: &Path, data_dir: &Path) -> Result<RestoreReport
         return Err(ImportError::NothingToRefresh(target));
     }
     let snapshot = prepare_snapshot(&backup, data_dir)?;
+    if cutover_at(&target)?.is_some() && !has_table(snapshot.path(), "srv_meta")? {
+        return Err(ImportError::NotAServerBackup(backup));
+    }
     let previous_kept_as = backup_current(&target)?;
 
     let mut conn = open_writer(&inventory_db_in(data_dir))?;
@@ -355,6 +406,139 @@ pub fn restore_inventory(backup: &Path, data_dir: &Path) -> Result<RestoreReport
         categories,
         previous_kept_as,
     })
+}
+
+/// What `cutover` did.
+#[derive(Debug)]
+pub struct CutoverReport {
+    pub target: PathBuf,
+    /// When the database became the real one (RFC 3339, UTC).
+    pub at: String,
+    /// When the desktop copy was taken.
+    pub copy_taken_at: String,
+    /// Login names of the accounts (all of them stay).
+    pub users: Vec<String>,
+    /// Rows in `inventory_cards`.
+    pub inventory_rows: i64,
+    /// The newest inventory version: category, time, kind.
+    pub newest_data: Option<(String, String, String)>,
+    /// Backup of the database as it was right before.
+    pub kept_as: PathBuf,
+}
+
+/// Kind of the backup taken right before the cutover. Never pruned: there is
+/// only one cutover.
+pub const BEFORE_CUTOVER: &str = "cutover";
+
+/// Makes the desktop copy in `data_dir` the real database, in place: users,
+/// sessions, settings, imports and everything else stay; `srv_meta`
+/// `cutover.at` is set (ends the "test copy" notices) and audited in the same
+/// transaction. Refused unless the database is a desktop copy that has not
+/// been cut over yet, and when it fails the integrity check. The server must
+/// be stopped (data folder lock); a backup is kept first.
+pub fn cutover(data_dir: &Path) -> Result<CutoverReport, ImportError> {
+    let _lock = DataDirLock::acquire(data_dir)?;
+    let db = inventory_db_in(data_dir);
+    let target = db.path().to_path_buf();
+    if !target.exists() {
+        return Err(ImportError::NoDatabase(target));
+    }
+    let problems = integrity_problems(&target)?;
+    if !problems.is_empty() {
+        return Err(ImportError::Damaged(problems));
+    }
+    let mut conn = open_writer(&db)?;
+    // Checked before the backup (no backup for a refused cutover) and again
+    // in the transaction that writes.
+    cutover_allowed(&conn, &target)?;
+    let kept_as = backup_as(&target, BEFORE_CUTOVER)?;
+
+    let tx = conn.transaction()?;
+    let copy_taken_at = cutover_allowed(&tx, &target)?;
+    let now = chrono::Utc::now();
+    let at = migrations::format_utc(now);
+    let users = {
+        let mut stmt = tx.prepare("SELECT username FROM srv_users ORDER BY id")?;
+        let names = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        names.collect::<Result<Vec<_>, _>>()?
+    };
+    let inventory_rows: i64 =
+        tx.query_row("SELECT COUNT(*) FROM inventory_cards", [], |r| r.get(0))?;
+    let newest_data = tx
+        .query_row(
+            "SELECT category, created_at, kind FROM srv_inventory_versions ORDER BY id DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    migrations::set_meta(&tx, META_CUTOVER_AT, &at)?;
+    audit::record(
+        &tx,
+        now,
+        Actor::Cli,
+        action::CUTOVER,
+        None,
+        serde_json::json!({
+            "copy_taken_at": copy_taken_at,
+            "users": users.len(),
+            "inventory_rows": inventory_rows,
+            "newest_data": newest_data.as_ref().map(|(category, time, kind)| {
+                serde_json::json!({ "category": category, "at": time, "kind": kind })
+            }),
+        }),
+    )?;
+    tx.commit()?;
+    Ok(CutoverReport {
+        target,
+        at,
+        copy_taken_at,
+        users,
+        inventory_rows,
+        newest_data,
+        kept_as,
+    })
+}
+
+/// The time the desktop copy was taken, when a cutover is allowed.
+fn cutover_allowed(conn: &Connection, target: &Path) -> Result<String, ImportError> {
+    if let Some(at) = migrations::get_meta(conn, META_CUTOVER_AT)? {
+        return Err(ImportError::AlreadyCutOver(at));
+    }
+    migrations::get_meta(conn, META_COPY_TAKEN_AT)?
+        .ok_or_else(|| ImportError::NotADesktopCopy(target.to_path_buf()))
+}
+
+/// When the database at `path` became the real one, if it has (`None` for
+/// a file without server tables).
+fn cutover_at(path: &Path) -> Result<Option<String>, ImportError> {
+    if !has_table(path, "srv_meta")? {
+        return Ok(None);
+    }
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    Ok(migrations::get_meta(&conn, META_CUTOVER_AT)?)
+}
+
+/// `import-desktop` never overwrites the real database.
+fn refuse_real_database(target: &Path) -> Result<(), ImportError> {
+    match cutover_at(target)? {
+        Some(at) => Err(ImportError::RealDatabase(target.to_path_buf(), at)),
+        None => Ok(()),
+    }
+}
+
+/// Whether the database at `path` (opened read-only) has the table `name`.
+fn has_table(path: &Path, name: &str) -> Result<bool, ImportError> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [name],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
 }
 
 /// Lock, canonical source, target path; refuses importing the target itself.
@@ -527,16 +711,21 @@ pub const KEEP_REPLACED: usize = 3;
 /// still in its WAL) as `inventory.db.replaced-<timestamp>.bak`. Only the
 /// newest [`KEEP_REPLACED`] of these backups are kept.
 fn backup_current(target: &Path) -> Result<PathBuf, ImportError> {
-    let stamp = chrono::Local::now().format("%Y%m%dT%H%M%S").to_string();
-    let backup = unique_backup_path(target, REPLACED, &stamp);
-    {
-        let conn = Connection::open(target)?;
-        conn.busy_timeout(BUSY_TIMEOUT)?;
-        conn.execute("VACUUM INTO ?1", [backup.to_string_lossy().as_ref()])?;
-    }
+    let backup = backup_as(target, REPLACED)?;
     if let Some(dir) = target.parent() {
         prune_backups(dir, REPLACED, KEEP_REPLACED)?;
     }
+    Ok(backup)
+}
+
+/// Saves a consistent copy of the database at `target` (WAL included) as
+/// `inventory.db.<kind>-<timestamp>.bak`.
+fn backup_as(target: &Path, kind: &str) -> Result<PathBuf, ImportError> {
+    let stamp = chrono::Local::now().format("%Y%m%dT%H%M%S").to_string();
+    let backup = unique_backup_path(target, kind, &stamp);
+    let conn = Connection::open(target)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.execute("VACUUM INTO ?1", [backup.to_string_lossy().as_ref()])?;
     Ok(backup)
 }
 

@@ -53,6 +53,7 @@ check_stock_server import-desktop --data-dir <DIR> --db <desktop inventory.db> [
 check_stock_server create-admin --data-dir <DIR> --username <NAME> [--display-name <NAME>] [--if-none]
 check_stock_server reset-password --data-dir <DIR> --username <NAME>
 check_stock_server restore-inventory --data-dir <DIR> --backup <inventory.db.import-….bak>
+check_stock_server cutover --data-dir <DIR>      # once: the desktop copy becomes the real database
 check_stock_server health [--bind 127.0.0.1:8080]   # exit code 0 when the running server is healthy
 ```
 
@@ -86,8 +87,18 @@ and logs it as `inventory.restored`. Use it after a wrong import: importing
 the right file afterwards brings the stock back, but the copies the wrong
 file counted as sold would stay in the sales history.
 
-`create-admin`, `reset-password` and `restore-inventory` need the server to
-be stopped. They ask
+`cutover` (Phase 5, once) makes a desktop copy the real database in place:
+everything stays (accounts, sessions, settings, imports made on the server),
+`srv_meta` `cutover.at` is set and the "test copy" notices end; it is logged
+as `server.cutover`. It refuses a database that was never a desktop copy, one
+that is already cut over and one that fails `PRAGMA integrity_check`, and
+first keeps the database as `inventory.db.cutover-<time>.bak` (never pruned).
+From then on `import-desktop` (`--refresh` / `--replace`) refuses to overwrite
+the database, and `restore-inventory` only takes backups of the server
+database (files with its tables), never the desktop app's file.
+
+`create-admin`, `reset-password`, `restore-inventory` and `cutover` need the
+server to be stopped. They ask
 for the password on the terminal (twice, without echo) or read one line from
 standard input; passwords are never command-line arguments.
 
@@ -220,8 +231,8 @@ docker build -f check_stock/server/Dockerfile -t check_stock_server .
   start once with `serve --create-empty`; then `docker compose run --rm -it
   check-stock create-admin --data-dir /data --username <name>`. Commands
   that write (`import-desktop`, `create-admin`, `reset-password`,
-  `restore-inventory`) need the service stopped: the server locks the data
-  folder.
+  `restore-inventory`, `cutover`) need the service stopped: the server locks
+  the data folder.
 - **Updates:** the server migrates its tables on start and refuses a
   database written by a newer version, so an older image cannot open the
   database after an update. Pin a version (`:<version>` from a `v…` release
@@ -367,7 +378,7 @@ files are out of date.
   `import-desktop --ruleset`) and prices exported (ticks, hand prices and
   drafts are work state and not logged). Written in the same transaction as the change.
 - **One process per data folder.** `serve`, `import-desktop`, `create-admin`,
-  `reset-password` and `restore-inventory` hold an OS file lock on
+  `reset-password`, `restore-inventory` and `cutover` hold an OS file lock on
   `<data-dir>/.lock`.
 - **Database:** one writer connection (foreign keys on) plus read-only
   readers (SQLite read-only flag and `query_only`), WAL mode, 5 s busy
@@ -448,3 +459,9 @@ cd check_stock
 cargo test -p check_stock_server
 ./run_quality_checks.sh    # whole workspace: desktop app, core, server
 ```
+
+The parity tests (`…_equal(s)_cores_csv_for_the_fixture`) check that every
+CSV people upload again or work with (stock update, price file + undo,
+Powertools bulk lot, move lists, restock buy list, buy-helper breakdown)
+equals core's output (what the desktop app wrote) for
+`core/tests/fixtures/inventory-report-Magic.csv`, byte for byte.

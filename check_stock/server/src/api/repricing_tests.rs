@@ -946,3 +946,75 @@ async fn only_editors_see_their_draft() {
     .await;
     assert_eq!(body["name"], "My repricing rules");
 }
+
+/// Parity (Phase 5): the price file and its undo file equal core's for the
+/// fixture (rules on the current price, so no market data is needed).
+#[tokio::test]
+async fn the_export_and_undo_equal_cores_csv_for_the_fixture() {
+    use check_stock_core::formatters::format_price_diff_csv;
+    use check_stock_core::repricing::{
+        evaluate, listings_from_cards, ticked_changes, Condition, Finish, ListingFacts, PriceBase,
+        Rule,
+    };
+    use std::collections::HashMap;
+    let app = TestApp::new();
+    stock(&app, crate::bins::tests::parity_csv()).await;
+    let mut ruleset = follow_trend();
+    let mut keep = Rule::new("Keep mythics");
+    keep.conditions = vec![Condition::Rarity(vec!["Mythic".into()])];
+    keep.action.base = PriceBase::Keep;
+    let mut foils = Rule::new("Foils up");
+    foils.conditions = vec![Condition::Finish(Finish::Foil)];
+    foils.action.base = PriceBase::Current;
+    foils.action.percent = 125.0;
+    let mut rest = Rule::new("The rest down");
+    rest.action.base = PriceBase::Current;
+    rest.action.percent = 90.0;
+    ruleset.rules = vec![keep, foils, rest];
+    ruleset.sanitize();
+    let to_publish = ruleset.clone();
+    app.state
+        .db
+        .write(move |conn| {
+            let tx = conn.transaction()?;
+            let outcome =
+                crate::repricing::publish_in_tx(&tx, &to_publish, 0, chrono::Utc::now(), "test")?;
+            assert!(outcome.is_ok());
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (router, cookie) = user(&app, "anna", &[VIEW, EXPORT]).await;
+    let page = review(&router, &cookie, "").await;
+    let (status, result) = export_now(&router, &cookie, &page).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let id = result["id"].as_i64().unwrap();
+    let mut files = Vec::new();
+    for kind in ["csv", "undo"] {
+        let (status, _, body) = send(
+            &router,
+            request(
+                Method::GET,
+                &format!("/api/repricing/exports/{id}/{kind}"),
+                None,
+                Some(&cookie),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        files.push(body.as_str().unwrap().to_string());
+    }
+
+    let cards = crate::bins::tests::parity_cards();
+    let listings = listings_from_cards(&cards, |_| ListingFacts::default());
+    let today = chrono::Local::now().date_naive();
+    let eval = evaluate(&ruleset, &listings, &HashMap::new(), &HashMap::new(), today);
+    let changes = ticked_changes(&eval, &listings, |_, p| p.default_ticked());
+    assert!(changes.len() >= 5, "{changes:?}");
+    let rows: Vec<usize> = changes.iter().map(|c| c.row).collect();
+    let new: HashMap<usize, f64> = changes.iter().map(|c| (c.row, c.new_price)).collect();
+    let old: HashMap<usize, f64> = changes.iter().map(|c| (c.row, c.old_price)).collect();
+    assert_eq!(files[0], format_price_diff_csv(&cards, &rows, &new));
+    assert_eq!(files[1], format_price_diff_csv(&cards, &rows, &old));
+}

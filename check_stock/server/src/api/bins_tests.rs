@@ -399,3 +399,50 @@ async fn a_plan_larger_than_a_list_can_hold_is_refused() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(body["error"]["code"], "too_many_moves");
 }
+
+/// Parity (Phase 5): both move lists, all ticked, equal core's plans.
+#[tokio::test]
+async fn move_lists_equal_cores_csv_for_the_fixture() {
+    use check_stock_core::bin_consolidation::{
+        plan_consolidation, plan_variant_defrag, to_update_csv,
+    };
+    let app = TestApp::new();
+    keep(&app, crate::bins::tests::parity_csv()).await;
+    let (router, cookie) = mover(&app).await;
+    let cards = crate::bins::tests::parity_cards();
+    for (body, expected) in [
+        (
+            json!({ "kind": "consolidation", "threshold": 20 }),
+            plan_consolidation(&cards, 20),
+        ),
+        (json!({ "kind": "defrag" }), plan_variant_defrag(&cards)),
+    ] {
+        let (status, created) = make_list(&router, &cookie, body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let ids: Vec<Value> = created["list"]["moves"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].clone())
+            .collect();
+        assert!(!ids.is_empty(), "{body}: the fixture needs moves");
+        assert_eq!(ids.len(), expected.moves.len(), "{body}");
+        let (status, _, ticked) = call(
+            &router,
+            &cookie,
+            Method::PUT,
+            "/api/bins/list/ticks",
+            Some(json!({ "ids": ids, "done": true })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{ticked}");
+        let (status, _, csv) =
+            call(&router, &cookie, Method::GET, "/api/bins/list/export", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}: {csv}");
+        assert_eq!(
+            csv.as_str().unwrap(),
+            to_update_csv(&expected.moves),
+            "{body}"
+        );
+    }
+}

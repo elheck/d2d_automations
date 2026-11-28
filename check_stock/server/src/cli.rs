@@ -39,6 +39,12 @@ pub enum Command {
     /// settings and the audit log stay; the current database is kept as a
     /// backup first. The server must be stopped.
     RestoreInventory(RestoreArgs),
+    /// Make the desktop copy the real database, in place (the move from the
+    /// desktop app): everything stays (accounts, imports, settings), the
+    /// "test copy" notices end. Only once, only for a desktop copy; the
+    /// server must be stopped; a backup is kept first. Afterwards
+    /// import-desktop refuses to overwrite the database.
+    Cutover(CutoverArgs),
     /// Ask the running server whether it is healthy (`GET /api/health` on
     /// loopback); exit code 0 when it is. For container health checks.
     Health(HealthArgs),
@@ -150,6 +156,12 @@ pub struct RestoreArgs {
 }
 
 #[derive(Args, Debug)]
+pub struct CutoverArgs {
+    #[arg(long, env = "CHECK_STOCK_DATA_DIR")]
+    pub data_dir: PathBuf,
+}
+
+#[derive(Args, Debug)]
 pub struct CreateAdminArgs {
     #[arg(long, env = "CHECK_STOCK_DATA_DIR")]
     pub data_dir: PathBuf,
@@ -245,6 +257,30 @@ pub fn run_command(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 "The database as it was before is kept as {}.",
                 report.previous_kept_as.display()
             );
+        }
+        Command::Cutover(args) => {
+            let report = import::cutover(&args.data_dir)?;
+            println!(
+                "{} is now the real database (cutover at {}; desktop copy taken {}).",
+                report.target.display(),
+                report.at,
+                report.copy_taken_at
+            );
+            let newest = match &report.newest_data {
+                Some((category, at, kind)) => format!(", newest data: {category} ({kind}, {at})"),
+                None => String::new(),
+            };
+            println!("Kept: {} inventory rows{newest}.", report.inventory_rows);
+            if report.users.is_empty() {
+                println!("There are no accounts yet: create one with create-admin.");
+            } else {
+                println!("Accounts kept: {}.", report.users.join(", "));
+            }
+            println!(
+                "The database as it was before is kept as {}.",
+                report.kept_as.display()
+            );
+            println!("From now on import-desktop refuses to overwrite this database.");
         }
         Command::CreateAdmin(args) => {
             match admin::create_admin(

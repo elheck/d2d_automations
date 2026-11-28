@@ -525,3 +525,24 @@ async fn stored_settings_that_no_longer_fit_fall_back_to_the_defaults() {
         );
     }
 }
+
+/// Parity (Phase 5): the breakdown equals core's export for the fixture.
+#[tokio::test]
+async fn the_export_equals_cores_csv_for_the_fixture() {
+    let (_app, router, cookie) = buyer().await;
+    let response = router
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/api/buy-helper/export",
+            Some(json!({ "csv": crate::bins::tests::parity_csv(), "params": default_params() })),
+            Some(&cookie),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let expected = export_csv(&crate::bins::tests::parity_cards(), &BuyParams::default()).unwrap();
+    assert!(expected.lines().count() > 5, "{expected}");
+    assert_eq!(String::from_utf8(bytes.to_vec()).unwrap(), expected);
+}

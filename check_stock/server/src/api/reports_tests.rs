@@ -275,3 +275,43 @@ async fn invalid_restock_parameters_are_refused() {
     let (status, _, _) = export(&router, &cookie, "min_copies=0&sort=velocity&desc=true").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+/// Parity (Phase 5): the buy list equals core's for the fixture's history.
+#[tokio::test]
+async fn the_buy_list_equals_cores_csv_for_the_fixture() {
+    use check_stock_core::inventory_db::{get_restock_candidates_conn, sync_inventory_on_conn};
+    use check_stock_core::{format_buy_list_csv, rank_candidates, sort_ranked, RestockSort};
+    let app = TestApp::new();
+    app.state
+        .db
+        .write(|conn| {
+            let mut cards = crate::bins::tests::parity_cards();
+            sync_inventory_on_conn(conn, &cards, "Magic", "2026-10-01")?;
+            for card in &mut cards {
+                match card.name.as_str() {
+                    "Island" | "Lightning Bolt" | "Counterspell" => card.quantity = "0".into(),
+                    "Thoughtseize" => card.quantity = "1".into(),
+                    _ => {}
+                }
+            }
+            sync_inventory_on_conn(conn, &cards, "Magic", "2026-10-08")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (router, cookie) = user_with(&app, "owner", &["analysis.view", "financials.view"]).await;
+    let (status, _, csv) = export(&router, &cookie, "min_copies=1&sort=velocity&desc=true").await;
+    assert_eq!(status, StatusCode::OK, "{csv}");
+
+    let candidates = app
+        .state
+        .db
+        .read(|conn| get_restock_candidates_conn(conn, None))
+        .await
+        .unwrap();
+    let mut rows = rank_candidates(candidates, 1);
+    sort_ranked(&mut rows, RestockSort::Velocity, true);
+    let expected = format_buy_list_csv(&rows, true);
+    assert!(expected.lines().count() > 2, "{expected}");
+    assert_eq!(csv, expected);
+}

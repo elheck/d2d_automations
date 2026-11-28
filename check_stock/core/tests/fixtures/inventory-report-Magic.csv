@@ -1,0 +1,11 @@
+cardmarketId,quantity,name,set,setCode,cn,condition,language,isFoil,isSigned,finishType,price,comment,location,nameDE,nameES,nameFR,nameIT,rarity,listedAt
+501,4,Lightning Bolt,Magic 2010,M10,146,NM,English,,,Regular,0.80,,A-0-0-1-L3-R,Blitzschlag,Rayo,Foudre,Fulmine,Common,
+502,1,"Borrowing 100,000 Arrows",Portal Three Kingdoms,PTK,25,EX,English,,,Regular,1.20,"has a ""crease""",A-0-0-2-L3-R,"Leihe 100.000 Pfeile",,,,Uncommon,
+503,2,Llanowar Elves,Dominaria,DOM,168,NM,German,,,Foil,0.45,,A-0-0-2-L4-R,Elfen von Llanowar,,,,Common,
+504,1,Sheoldred the Apocalypse,Dominaria United,DMU,107,NM,English,true,,Foil,95.00,=HYPERLINK(x),A-0-0-3-L5-R,Sheoldred die Apokalypse,,,,Mythic,
+505,1,Counterspell,Masters 25,A25,50,LP,Italian,,true,Regular,2.50,signed by the artist,A-0-0-4-L5-R,Gegenzauber,,,Contromagia,Uncommon,
+501,2,Lightning Bolt,Magic 2010,M10,146,NM,English,,,Regular,0.80,,A-0-0-4-L3-R,Blitzschlag,Rayo,Foudre,Fulmine,Common,
+506,0,Sold Out Card,Test Set,TST,9,NM,English,,,Regular,3.00,,A-0-0-5-L3-R,,,,,Rare,
+507,3,Thoughtseize,Theros,THS,107,GD,Spanish,,,Regular,12.34,,A-0-0-5-L6-R,Gedankenfetzen,Arrebato mental,,,Rare,
+508,1,+2 Mace,Adventures in the Forgotten Realms,AFR,1,NM,French,,,Regular,0.15,,A-0-0-6-L7-R,+2-Streitkolben,,Masse +2,,Common,
+509,6,Island,Unlimited,2ED,290,PO,English,,,Regular,0.30,,A-0-0-6-L1-R,Insel,Isla,Île,Isola,Common,

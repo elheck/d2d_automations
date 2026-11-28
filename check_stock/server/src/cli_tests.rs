@@ -240,3 +240,12 @@ fn inventory_sync_url_option() {
     };
     assert!(bad.to_config().is_err());
 }
+
+#[test]
+fn cutover_takes_only_the_data_folder() {
+    let Command::Cutover(args) = parse(&["cutover", "--data-dir", "/data"]).unwrap().command else {
+        panic!("expected cutover");
+    };
+    assert_eq!(args.data_dir, PathBuf::from("/data"));
+    assert!(parse(&["cutover", "--data-dir", "/data", "--db", "x.db"]).is_err());
+}
