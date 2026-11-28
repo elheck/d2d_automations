@@ -35,6 +35,7 @@ pub mod password;
 pub mod permissions;
 pub mod picking;
 pub mod precon;
+pub mod probe;
 pub mod rate_limit;
 pub mod repricing;
 pub mod sessions;

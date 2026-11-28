@@ -53,6 +53,7 @@ check_stock_server import-desktop --data-dir <DIR> --db <desktop inventory.db> [
 check_stock_server create-admin --data-dir <DIR> --username <NAME> [--display-name <NAME>] [--if-none]
 check_stock_server reset-password --data-dir <DIR> --username <NAME>
 check_stock_server restore-inventory --data-dir <DIR> --backup <inventory.db.import-….bak>
+check_stock_server health [--bind 127.0.0.1:8080]   # exit code 0 when the running server is healthy
 ```
 
 | Option | Environment variable | Meaning |
@@ -67,6 +68,11 @@ check_stock_server restore-inventory --data-dir <DIR> --backup <inventory.db.imp
 | `--replace` | | `import-desktop`: replace the whole database file |
 | `--ruleset` | | `import-desktop`: publish the desktop's repricing rules as the next revision (read first, so a bad file stops the import; nothing happens when they are already published) |
 | `--if-none` | | `create-admin`: do nothing if any user exists |
+
+`health` asks the running server for `GET /api/health` over loopback (a
+server on `0.0.0.0` is asked on `127.0.0.1`, with `Host: localhost`) and
+exits with 0 when it answers 200. It reads `CHECK_STOCK_BIND` like `serve`,
+so in the Docker image it needs no arguments (the image's `HEALTHCHECK`).
 
 `--refresh` and `--replace` keep the previous database as
 `inventory.db.replaced-<time>.bak` (the newest 3 are kept).
@@ -178,6 +184,58 @@ change applies to the user's next request, without a new login.
 The server keeps at least one enabled user with *Manage users*: removing that
 permission from the last admin, or disabling or deleting them, is refused.
 Nobody can disable or delete their own account.
+
+## Docker image
+
+`server/Dockerfile` builds the web UI (Node 24), the server with the UI built
+in (Rust, `--locked`) and a small runtime image (Debian slim, user
+`check_stock`, uid/gid 10001, no shell login). Build from the repository
+root, with BuildKit (default since Docker 23):
+
+```bash
+docker build -f check_stock/server/Dockerfile -t check_stock_server .
+```
+
+- **Build context is a whitelist** (`server/Dockerfile.dockerignore`, used
+  by BuildKit instead of the root `.dockerignore`): only the source code
+  goes in; databases, inventory exports, `dev-data/`, `.bak`, `.env`,
+  `node_modules`, `target` and `dist` never do. The legacy builder uses the
+  root `.dockerignore`, which leaves `check_stock/` out: the build then
+  fails instead of copying data.
+- **Preset:** `CHECK_STOCK_DATA_DIR=/data`, `CHECK_STOCK_BIND=0.0.0.0:8080`
+  (all of the container's interfaces; what compose publishes decides who
+  reaches it), `TZ=Europe/Berlin` ("today" for market data and the digest),
+  `HEALTHCHECK` via `check_stock_server health`, default command `serve`.
+- **HTTPS is required** from other machines: the session cookie is
+  `__Host-…`, which browsers only keep over HTTPS (or on localhost). Run it
+  behind Caddy and publish no port of this container.
+- **One volume `/data`** (database, backups, caches, the lock). A named
+  volume takes over the image's ownership; a host folder needs
+  `chown 10001:10001`. A read-only root filesystem works with
+  `tmpfs: /tmp`.
+- **First start:** `serve` refuses to start without a database. Either
+  import the desktop data in a one-off container (`docker compose run --rm
+  check-stock import-desktop --data-dir /data --db /import/inventory.db
+  --ruleset /import/repricing_ruleset.json`, files mounted read-only) or
+  start once with `serve --create-empty`; then `docker compose run --rm -it
+  check-stock create-admin --data-dir /data --username <name>`. Commands
+  that write (`import-desktop`, `create-admin`, `reset-password`,
+  `restore-inventory`) need the service stopped: the server locks the data
+  folder.
+- **Updates:** the server migrates its tables on start and refuses a
+  database written by a newer version, so an older image cannot open the
+  database after an update. Pin a version (`:<version>` from a `v…` release
+  or `:<commit>`), back up `/data` before updating, and update on purpose
+  (no automatic pulls of `:latest`).
+- **Compose service names** must use `-`, not `_` (`inventory-sync`): host
+  allowlists only accept letters, digits, `-` and `.`.
+
+CI (`build_check_stock_image` in `.github/workflows/rust.yml`) builds the
+image on every run that touches check_stock, after the check_stock tests,
+and smoke-tests it (starts with `--create-empty`, `health`, `/api/health`,
+the UI is built in, not root). Only pushes to `main` publish it as
+`ghcr.io/<owner>/check_stock_server:latest` and `:<commit>`; a `v…` release
+tag publishes `:<version>` and `:latest` (`release.yml`).
 
 ## Web UI
 

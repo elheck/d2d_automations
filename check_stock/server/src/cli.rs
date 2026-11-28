@@ -39,6 +39,17 @@ pub enum Command {
     /// settings and the audit log stay; the current database is kept as a
     /// backup first. The server must be stopped.
     RestoreInventory(RestoreArgs),
+    /// Ask the running server whether it is healthy (`GET /api/health` on
+    /// loopback); exit code 0 when it is. For container health checks.
+    Health(HealthArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct HealthArgs {
+    /// The address the server was started with (as for `serve`); a server
+    /// on all interfaces is asked on loopback.
+    #[arg(long, env = "CHECK_STOCK_BIND", default_value_t = DEFAULT_BIND)]
+    pub bind: SocketAddr,
 }
 
 #[derive(Args, Debug)]
@@ -251,6 +262,13 @@ pub fn run_command(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                     log::debug!("Users exist already; nothing created.")
                 }
             }
+        }
+        Command::Health(args) => {
+            crate::probe::probe(
+                crate::probe::probe_target(args.bind),
+                crate::probe::PROBE_TIMEOUT,
+            )?;
+            println!("healthy");
         }
         Command::ResetPassword(args) => {
             admin::reset_password(&args.data_dir, &args.username, admin::read_new_password)?;
