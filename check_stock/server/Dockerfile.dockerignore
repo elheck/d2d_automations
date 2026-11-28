@@ -1,0 +1,39 @@
+# Build context of check_stock/server/Dockerfile (BuildKit uses this file
+# instead of the root .dockerignore). A whitelist: only the source code the
+# image is built from. Everything else stays out, above all real shop data:
+# databases, inventory exports and dev-data copies sit in check_stock/.
+*
+
+!mtg_common/Cargo.toml
+!mtg_common/src
+
+!check_stock/Cargo.toml
+!check_stock/Cargo.lock
+!check_stock/src
+!check_stock/core/Cargo.toml
+!check_stock/core/src
+!check_stock/server/Cargo.toml
+!check_stock/server/build.rs
+!check_stock/server/src
+
+!check_stock/web/package.json
+!check_stock/web/package-lock.json
+!check_stock/web/.npmrc
+!check_stock/web/index.html
+!check_stock/web/vite.config.ts
+!check_stock/web/tsconfig.json
+!check_stock/web/public
+!check_stock/web/src
+
+# Never, not even inside the folders above.
+**/*.db
+**/*.db-*
+**/*.sqlite
+**/*.sqlite3
+**/*.bak
+**/*.csv
+**/.env
+**/*.env
+**/node_modules
+**/target
+**/dist
