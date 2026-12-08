@@ -27,6 +27,8 @@ pub mod precon_loader;
 pub mod price_trends;
 pub mod repricing;
 pub mod restock;
+pub mod sealed_ev;
+pub mod sealed_loader;
 pub mod search;
 pub mod spreadsheet;
 pub mod stock_analysis;

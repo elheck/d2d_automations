@@ -5,6 +5,8 @@
 //! `ApiError` via `From` at call sites.
 
 pub use mtg_common::mtgjson::{
-    is_safe_deck_file_name, resolve_decks, DeckBoard, DeckCard, DeckRef, DeckResolution,
-    MtgjsonClient, PreconDeck, SealedIndex, SealedPrecon,
+    is_safe_deck_file_name, is_safe_set_code, resolve_decks, set_file_name, BoosterConfig,
+    BoosterSheet, BoosterVariant, CatalogProduct, CatalogSet, DeckBoard, DeckCard, DeckKey,
+    DeckListEntry, DeckRef, DeckResolution, FixedCard, MtgjsonClient, PackRef, PreconDeck,
+    SealedCatalog, SealedContents, SealedIndex, SealedKind, SealedPrecon, SetCard, SetData,
 };

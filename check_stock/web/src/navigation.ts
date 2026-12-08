@@ -8,6 +8,7 @@ export type NavPath =
   | "/singles"
   | "/buy-helper"
   | "/precon-ev"
+  | "/sealed-ev"
   | "/restock"
   | "/movers"
   | "/mispricing"
@@ -99,6 +100,12 @@ export const NAV_GROUPS: NavGroup[] = [
         label: "Precon EV",
         permission: "precon_ev.use",
         description: "Rank Commander precons by the value of their singles against the sealed price.",
+      },
+      {
+        to: "/sealed-ev",
+        label: "Sealed EV",
+        permission: "sealed_ev.use",
+        description: "Rank booster boxes, packs, bundles and prerelease kits by the expected value of their singles.",
       },
     ],
   },

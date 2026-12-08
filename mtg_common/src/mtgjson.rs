@@ -11,6 +11,10 @@
 //!   product's `mcmId` to the deck(s) it contains.
 //! - `decks/{fileName}.json` (~0.5 MB each): the full decklist.
 //!
+//! The sealed EV also reads `SetList.json` (its own reduction, the sealed
+//! catalog) and one `{SET}.json` per set for the booster contents; see
+//! [`sealed`].
+//!
 //! All responses are untrusted: bodies are size-capped while streaming,
 //! parsed into minimal typed structs, and bounds-checked. `fileName` is the
 //! only remote value ever used in a URL path (and, by callers, in a cache
@@ -20,6 +24,14 @@ use crate::error::{MtgError, MtgResult};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
+
+pub mod sealed;
+
+pub use sealed::{
+    is_safe_set_code, set_file_name, set_url, BoosterConfig, BoosterSheet, BoosterVariant,
+    CatalogProduct, CatalogSet, FixedCard, PackRef, SealedCatalog, SealedContents, SealedKind,
+    SetCard, SetData,
+};
 
 /// Base URL of the MTGJSON v5 API.
 pub const MTGJSON_API: &str = "https://mtgjson.com/api/v5";
@@ -63,7 +75,7 @@ pub struct DeckListEntry {
 }
 
 /// A deck named inside a sealed product, identified by set code + deck name.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct DeckKey {
     pub set_code: String,
     pub name: String,
@@ -680,6 +692,28 @@ impl MtgjsonClient {
         parse_deck(&body)
     }
 
+    /// `GET /SetList.json` reduced to the sealed EV's catalog.
+    pub async fn sealed_catalog(&self) -> MtgResult<SealedCatalog> {
+        let body = self
+            .get_capped(
+                &self.url("/SetList.json"),
+                SET_LIST_TIMEOUT,
+                MAX_SET_LIST_BYTES,
+            )
+            .await?;
+        sealed::parse_sealed_catalog(&body)
+    }
+
+    /// `GET /{SET}.json` — one set's booster configurations and cards.
+    /// Refuses unsafe set codes without sending a request.
+    pub async fn set_file(&self, code: &str) -> MtgResult<SetData> {
+        let url = set_url(&self.base_url, code)?;
+        let body = self
+            .get_capped(&url, SET_LIST_TIMEOUT, sealed::MAX_SET_FILE_BYTES)
+            .await?;
+        sealed::parse_set_file(&body)
+    }
+
     // ── Blocking API (GUI background threads) ────────────────────────────────
 
     #[cfg(feature = "blocking")]
@@ -740,6 +774,25 @@ impl MtgjsonClient {
         let url = deck_url(&self.base_url, file_name)?;
         let body = self.get_capped_blocking(&url, HTTP_TIMEOUT, MAX_DECK_BYTES)?;
         parse_deck(&body)
+    }
+
+    /// Blocking variant of [`Self::sealed_catalog`].
+    #[cfg(feature = "blocking")]
+    pub fn sealed_catalog_blocking(&self) -> MtgResult<SealedCatalog> {
+        let body = self.get_capped_blocking(
+            &self.url("/SetList.json"),
+            SET_LIST_TIMEOUT,
+            MAX_SET_LIST_BYTES,
+        )?;
+        sealed::parse_sealed_catalog(&body)
+    }
+
+    /// Blocking variant of [`Self::set_file`].
+    #[cfg(feature = "blocking")]
+    pub fn set_file_blocking(&self, code: &str) -> MtgResult<SetData> {
+        let url = set_url(&self.base_url, code)?;
+        let body = self.get_capped_blocking(&url, SET_LIST_TIMEOUT, sealed::MAX_SET_FILE_BYTES)?;
+        sealed::parse_set_file(&body)
     }
 }
 

@@ -315,13 +315,28 @@ pub fn sales_candidates(
     decks: &HashMap<String, PreconDeck>,
     prices: &HashMap<u64, LatestPrice>,
 ) -> Vec<u64> {
-    let mut out: Vec<u64> = decks
-        .values()
-        .flat_map(|d| d.cards.iter())
-        .filter(|c| c.board != DeckBoard::Display)
-        .filter_map(|c| {
-            let p = prices.get(&c.mcm_id?)?;
-            let finishes = if c.is_foil {
+    sales_candidates_from(
+        decks
+            .values()
+            .flat_map(|d| d.cards.iter())
+            .filter(|c| c.board != DeckBoard::Display)
+            .filter_map(|c| Some((c.mcm_id?, c.is_foil))),
+        prices,
+    )
+}
+
+/// The rule behind [`sales_candidates`] for any `(card id, is foil)` pairs:
+/// cards priced at least [`SALES_MIN_PRICE_EUR`] in that finish (foils also
+/// by their non-foil price). Sorted, deduplicated.
+pub fn sales_candidates_from(
+    cards: impl IntoIterator<Item = (u64, bool)>,
+    prices: &HashMap<u64, LatestPrice>,
+) -> Vec<u64> {
+    let mut out: Vec<u64> = cards
+        .into_iter()
+        .filter_map(|(id, is_foil)| {
+            let p = prices.get(&id)?;
+            let finishes = if is_foil {
                 [p.trend, p.trend_foil]
             } else {
                 [p.trend, None]
@@ -330,7 +345,7 @@ pub fn sales_candidates(
                 .into_iter()
                 .flatten()
                 .any(|v| v >= SALES_MIN_PRICE_EUR)
-                .then_some(c.mcm_id?)
+                .then_some(id)
         })
         .collect();
     out.sort_unstable();
@@ -493,8 +508,19 @@ pub fn card_note<P: PriceFields>(
     field: PriceField,
     cutoff: f64,
 ) -> &'static str {
-    let counted = value.unit.is_some_and(|u| u.eur >= cutoff);
-    match (value.unit, value.card.mcm_id) {
+    price_note(value.card.mcm_id, value.unit, prices, field, cutoff)
+}
+
+/// [`card_note`] for any card: its Cardmarket id and unit price.
+pub fn price_note<P: PriceFields>(
+    mcm_id: Option<u64>,
+    unit: Option<UnitPrice>,
+    prices: &HashMap<u64, P>,
+    field: PriceField,
+    cutoff: f64,
+) -> &'static str {
+    let counted = unit.is_some_and(|u| u.eur >= cutoff);
+    match (unit, mcm_id) {
         (None, None) => "no Cardmarket id in MTGJSON",
         (None, Some(_)) => "no tracker price",
         (Some(u), Some(id)) if u.foil_fallback => {

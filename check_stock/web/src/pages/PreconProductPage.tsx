@@ -14,15 +14,11 @@ import {
   coverageText,
   formatRatio,
   isCardmarketUrl,
+  productId,
   ratioTone,
   soldText,
   soldTitle,
 } from "./preconEv";
-
-/** The id in the address, if it is one. */
-export function productId(raw: string | undefined): number | null {
-  return raw && /^\d{1,12}$/.test(raw) ? Number(raw) : null;
-}
 
 export function PreconProductPage() {
   const params = useParams({ strict: false }) as { id?: string };

@@ -25,6 +25,8 @@ const MispricingPage = page(() => import("./pages/MispricingPage"), "MispricingP
 const MoversPage = page(() => import("./pages/MoversPage"), "MoversPage");
 const PreconEvPage = page(() => import("./pages/PreconEvPage"), "PreconEvPage");
 const PreconProductPage = page(() => import("./pages/PreconProductPage"), "PreconProductPage");
+const SealedEvPage = page(() => import("./pages/SealedEvPage"), "SealedEvPage");
+const SealedProductPage = page(() => import("./pages/SealedProductPage"), "SealedProductPage");
 const BinAnalysisPage = page(() => import("./pages/BinAnalysisPage"), "BinAnalysisPage");
 const BulkLotsPage = page(() => import("./pages/BulkLotsPage"), "BulkLotsPage");
 const RepricingPage = page(() => import("./pages/RepricingPage"), "RepricingPage");
@@ -112,6 +114,26 @@ const preconProductRoute = createRoute({
   component: () => (
     <RequirePermission permission="precon_ev.use">
       <PreconProductPage />
+    </RequirePermission>
+  ),
+});
+
+const sealedRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: "/sealed-ev",
+  component: () => (
+    <RequirePermission permission="sealed_ev.use">
+      <SealedEvPage />
+    </RequirePermission>
+  ),
+});
+
+const sealedProductRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: "/sealed-ev/$id",
+  component: () => (
+    <RequirePermission permission="sealed_ev.use">
+      <SealedProductPage />
     </RequirePermission>
   ),
 });
@@ -270,6 +292,8 @@ const routeTree = rootRoute.addChildren([
     buyHelperRoute,
     preconRoute,
     preconProductRoute,
+    sealedRoute,
+    sealedProductRoute,
     restockRoute,
     moversRoute,
     mispricingRoute,

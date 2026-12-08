@@ -113,12 +113,12 @@ impl From<RankingSort> for PreconSort {
     }
 }
 
-fn invalid_params(message: &'static str) -> ApiError {
+pub(super) fn invalid_params(message: &'static str) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "invalid_params", message)
 }
 
 /// Core's parameters, if the values are allowed.
-fn ev_params(
+pub(super) fn ev_params(
     field: PriceColumn,
     sealed_field: PriceColumn,
     cutoff: f64,

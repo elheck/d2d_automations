@@ -119,6 +119,8 @@ permissions! {
         "Correct the price of recorded bulk lots, mark their removal as done, or undo a lot.";
     PreconEvUse = "precon_ev.use", Tools, "Precon EV", [],
         "Rank Commander precons by the value of their singles against the sealed price.";
+    SealedEvUse = "sealed_ev.use", Tools, "Sealed EV", [],
+        "Rank booster boxes, packs, bundles and prerelease kits by the expected value of their singles against the sealed price. Loading the data downloads from MTGJSON and the price tracker for everyone; each user's settings are saved.";
     BuyHelperUse = "buy_helper.use", Tools, "Buy Helper", [],
         "Value a purchase offer from a seller's card list. The list itself is never saved; each user's split rules and rates are.";
     ListingUse = "listing.use", Tools, "Singles listing", [],

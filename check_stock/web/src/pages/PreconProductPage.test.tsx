@@ -4,7 +4,7 @@ import { analyst } from "../test/fixtures";
 import { ARMY, history, preconSettings, product, row, status } from "../test/preconFixtures";
 import { renderApp } from "../test/renderApp";
 import { fakeServer } from "../test/server";
-import { productId } from "./PreconProductPage";
+import { productId } from "./preconEv";
 
 function server(extra: Parameters<typeof fakeServer>[0] = {}) {
   return fakeServer({

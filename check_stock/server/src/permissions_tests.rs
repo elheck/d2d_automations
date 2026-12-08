@@ -37,6 +37,7 @@ fn keys_are_stable() {
             "bulk_lot.finish",
             "bulk_lot.manage",
             "precon_ev.use",
+            "sealed_ev.use",
             "buy_helper.use",
             "listing.use",
         ]

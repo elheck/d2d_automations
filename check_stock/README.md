@@ -130,6 +130,26 @@ time of the data they use.
     whose 1-day average moved had a sale).
   - **Loading:** the server loads the precons once for everyone, in the
     background, and the sales follow afterwards.
+- **Sealed EV** (`/sealed-ev`): expected singles value of booster boxes,
+  booster packs, bundles and prerelease kits released in the last three
+  years, against their sealed price. Independent of the stock.
+  - **Pack contents:** MTGJSON's booster data per set: which sheets a pack
+    draws from, how many cards from each, and every card's odds (with its
+    Cardmarket product id, so no name matching). Pack EV = the exact
+    expectation over those odds. Boxes, bundles and kits add up their packs,
+    plus promos that are always in the product and a bundle's land pack;
+    dice, deck boxes and other extras are not valued.
+  - **Valuation:** the precon EV's rules (bulk cutoff, foil only if sold,
+    Liquid EV, ⚠ for a stale sealed price), plus **EV per pack**.
+  - **Product page:** the cards that add most, every pack type with its
+    sheets, and a simulation of 2,000 openings (unlucky / typical / lucky
+    value and the chance to reach the sealed price; the same every time).
+    The EV is an average: big hits pull it up, so most copies open below it.
+  - **Loading:** the server loads everything once for everyone, in the
+    background; the sales history follows. The first load downloads about
+    170 MB from MTGJSON (product list and set files, cached afterwards).
+    Products with a pack type MTGJSON has no booster data for say so
+    ("pack contents missing").
 
 ### Reports
 
@@ -174,10 +194,11 @@ day for everyone.
 - **Scryfall:** card data, images and card types (Bulk lots). Requests are
   spaced server-wide, and images come only from `cards.scryfall.io`.
 - **inventory_sync** (the price tracker, `../inventory_sync/`): latest prices,
-  price snapshots for movement, price history, and the Commander precon
-  catalog.
+  price snapshots for movement, price history, the Commander precon
+  catalog, and the prices of sealed products and their cards.
 - **MTGJSON** (`https://mtgjson.com/api/v5`): precon decklists with
-  Cardmarket product ids per card, and the sealed-product index.
+  Cardmarket product ids per card, the sealed-product index, and the set
+  files with booster contents (Sealed EV).
 
 ## Product categories
 
@@ -210,7 +231,12 @@ The server keeps its caches in `<data folder>/cache/`:
   are retried after 30 days);
 - `mtgjson_v1/`: complete precon decklists permanently, plus the sealed index
   (rebuilt weekly or when the tracker lists an unknown precon);
-- `precon_sales/`: sales statistics for the day.
+- `precon_sales/`: sales statistics for the day;
+- `mtgjson_sealed_v1/`: Sealed EV: the product list (re-checked weekly) and a
+  compact copy of each set file (booster sheets and cards, re-downloaded
+  after 30 days, after 1 day while cards still lack a Cardmarket id, or with
+  "Refresh MTGJSON data");
+- `sealed_sales/`: Sealed EV sales statistics for the day.
 
 Image files are only read or written for set codes and collector numbers made
 of ASCII letters, digits and `-`.

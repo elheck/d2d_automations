@@ -29,6 +29,7 @@ fn keys_never_change() {
     // Stored in the database: renaming one loses everyone's settings.
     assert_eq!(Setting::BuyHelper.key(), "buy_helper");
     assert_eq!(Setting::PreconEv.key(), "precon_ev");
+    assert_eq!(Setting::SealedEv.key(), "sealed_ev");
 }
 
 #[test]

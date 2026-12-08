@@ -1,7 +1,7 @@
 # check_stock_core
 
 Logic and data layer of the [MTG Stock Checker](../README.md): inventory
-database, repricing rules, bulk lots, precon EV, mispricing, restock, bin
+database, repricing rules, bulk lots, precon EV, sealed EV, mispricing, restock, bin
 consolidation, wantslist parsing, CSV import/export, caches and API clients.
 No UI, so both the egui desktop app (`../src/`) and the planned web server can
 use it.
@@ -14,7 +14,7 @@ the locations in:
 | What | API |
 |---|---|
 | Inventory database | `InventoryDb::in_dir(data_dir)` / `InventoryDb::at(file)`; backups go next to the file |
-| Image, card-type, MTGJSON, sales caches | `ImageCache::in_root(cache_root)`, `CardTypeCache::in_root`, `DeckCache::in_root`, `SalesCache::in_root` |
+| Image, card-type, MTGJSON, sales caches | `ImageCache::in_root(cache_root)`, `CardTypeCache::in_root`, `DeckCache::in_root`, `SealedCache::in_root`, `SalesCache::in_root` / `SalesCache::sealed_in_root` |
 | Scryfall card cache | `CardCache::load_in(cache_root)` |
 | Repricing ruleset | `repricing::RULESET_FILE_NAME` inside the app's config folder |
 

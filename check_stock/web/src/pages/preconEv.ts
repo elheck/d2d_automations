@@ -36,10 +36,7 @@ export const RANKING_COLUMNS: { label: string; sort?: RankingSort; numeric?: boo
 ];
 
 /** Clicking a column: the same one flips the direction; another one starts descending (names ascending). */
-export function nextSort(
-  current: { sort: RankingSort; desc: boolean },
-  column: RankingSort,
-): { sort: RankingSort; desc: boolean } {
+export function nextSort<S extends string>(current: { sort: S; desc: boolean }, column: S): { sort: S; desc: boolean } {
   if (current.sort === column) return { sort: column, desc: !current.desc };
   return { sort: column, desc: column !== "name" };
 }
@@ -97,4 +94,9 @@ export function jobText(status: JobStatus): string {
 /** Only links to Cardmarket product pages are rendered as links. */
 export function isCardmarketUrl(url: string | null | undefined): url is string {
   return typeof url === "string" && url.startsWith("https://www.cardmarket.com/");
+}
+
+/** The product id in a page address, if it is one. */
+export function productId(raw: string | undefined): number | null {
+  return raw && /^\d{1,12}$/.test(raw) ? Number(raw) : null;
 }

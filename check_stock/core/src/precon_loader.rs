@@ -239,7 +239,7 @@ pub fn load_sales(
 
 /// Loads decklists from the cache, downloading misses in parallel. Complete
 /// downloads are written back to the cache.
-fn load_decks(
+pub(crate) fn load_decks(
     client: &MtgjsonClient,
     cache: &DeckCache,
     needed: &[String],

@@ -65,6 +65,12 @@ import type {
   PreconStatusView,
   ProductDetail,
   RankingView,
+  SealedLoadRequest,
+  SealedProductDetail,
+  SealedRankingView,
+  SealedSettings,
+  SealedSettingsView,
+  SealedStatusView,
   BuyHelperSettings,
   BuyOffer,
   BuyOfferParams,
@@ -102,6 +108,9 @@ export const keys = {
   preconStatus: ["precon-status"] as const,
   preconSettings: ["precon-settings"] as const,
   precon: ["precon"] as const,
+  sealedStatus: ["sealed-status"] as const,
+  sealedSettings: ["sealed-settings"] as const,
+  sealed: ["sealed"] as const,
   dataInfo: ["data-info"] as const,
   restock: ["restock"] as const,
   marketStatus: ["market-status"] as const,
@@ -384,8 +393,10 @@ export function savePreconSettingsOnExit(settings: PreconSettings): void {
   void api.put(PRECON_SETTINGS, settings, { keepalive: true }).catch(() => undefined);
 }
 
-/** The query string of the pricing parameters. */
-export function evQuery(s: PreconSettings): URLSearchParams {
+/** The query string of the pricing parameters (precon and sealed EV share them). */
+export function evQuery(
+  s: Pick<PreconSettings, "field" | "sealed_field" | "cutoff" | "foil_needs_sales">,
+): URLSearchParams {
   return new URLSearchParams({
     field: s.field,
     sealed_field: s.sealed_field,
@@ -437,6 +448,92 @@ export function usePreconHistory(id: number, settings: PreconSettings | null, ve
     placeholderData: (previous, previousQuery) => (previousQuery?.queryKey[2] === id ? previous : undefined),
     staleTime: Infinity,
     retry: false,
+  });
+}
+
+// ── Sealed EV ────────────────────────────────────────────────────────────
+
+/** What is loaded and what the background jobs are doing (polled while they run). */
+export function useSealedStatus() {
+  return useQuery({
+    queryKey: keys.sealedStatus,
+    queryFn: () => api.get<SealedStatusView>("/api/sealed-ev/status"),
+    refetchInterval: (query) => {
+      const status = query.state.data;
+      const running = status && (status.load.state === "running" || status.sales.state === "running");
+      return running ? PRECON_POLL_MS : false;
+    },
+  });
+}
+
+export function useStartSealedLoad() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: SealedLoadRequest) => api.post<SealedStatusView>("/api/sealed-ev/load", body),
+    onSuccess: (status) => queryClient.setQueryData(keys.sealedStatus, status),
+  });
+}
+
+const SEALED_SETTINGS = "/api/sealed-ev/settings";
+
+export function useSealedSettings() {
+  return useQuery({
+    queryKey: keys.sealedSettings,
+    queryFn: () => api.get<SealedSettingsView>(SEALED_SETTINGS),
+    staleTime: Infinity,
+  });
+}
+
+export function useSaveSealedSettings() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (settings: SealedSettings) => api.put<SealedSettingsView>(SEALED_SETTINGS, settings),
+    // The detail page reads the settings too: show them there at once.
+    onMutate: (settings) => {
+      queryClient.setQueryData<SealedSettingsView>(keys.sealedSettings, (old) => (old ? { ...old, settings } : old));
+    },
+    onSuccess: async (view) => {
+      queryClient.setQueryData(keys.sealedSettings, view);
+      await queryClient.invalidateQueries({ queryKey: keys.audit });
+    },
+  });
+}
+
+/** Saves settings while the page is closing (see {@link saveBuyHelperSettingsOnExit}). */
+export function saveSealedSettingsOnExit(settings: SealedSettings): void {
+  void api.put(SEALED_SETTINGS, settings, { keepalive: true }).catch(() => undefined);
+}
+
+/** The sealed ranking for `settings` and `filter`; `version` = loaded data version (null: nothing loaded). */
+export function useSealedRanking(settings: SealedSettings | null, filter: string, version: number | null) {
+  return useQuery({
+    queryKey: [...keys.sealed, "ranking", version, settings, filter],
+    queryFn: () => {
+      if (!settings) throw new Error("no settings");
+      const query = evQuery(settings);
+      query.set("sort", settings.sort);
+      query.set("desc", String(settings.desc));
+      query.set("filter", filter);
+      query.set("kind", settings.kind);
+      query.set("hide_unvalued", String(settings.hide_unvalued));
+      return api.get<SealedRankingView>(`/api/sealed-ev/ranking?${query.toString()}`);
+    },
+    enabled: settings !== null && version !== null,
+    placeholderData: (previous) => previous,
+    staleTime: Infinity,
+  });
+}
+
+export function useSealedProduct(id: number, settings: SealedSettings | null, version: number | null) {
+  return useQuery({
+    queryKey: [...keys.sealed, "product", id, version, settings && evQuery(settings).toString()],
+    queryFn: () => {
+      if (!settings) throw new Error("no settings");
+      return api.get<SealedProductDetail>(`/api/sealed-ev/products/${id}?${evQuery(settings).toString()}`);
+    },
+    enabled: settings !== null && version !== null,
+    placeholderData: (previous, previousQuery) => (previousQuery?.queryKey[2] === id ? previous : undefined),
+    staleTime: Infinity,
   });
 }
 

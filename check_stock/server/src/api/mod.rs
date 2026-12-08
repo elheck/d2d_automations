@@ -23,6 +23,7 @@ mod picking;
 mod precon_ev;
 mod reports;
 mod repricing;
+mod sealed_ev;
 mod search;
 mod singles;
 mod stock_analysis;
@@ -152,6 +153,7 @@ fn api(state: AppState) -> Api {
     let api = singles::routes(api);
     let api = buy_helper::routes(api);
     let api = precon_ev::routes(api);
+    let api = sealed_ev::routes(api);
     let api = reports::routes(api);
     let api = movers::routes(api);
     let api = mispricing::routes(api);

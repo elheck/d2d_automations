@@ -13,6 +13,7 @@ use crate::password::{self, PasswordError};
 use crate::precon::PreconService;
 use crate::rate_limit::LoginRateLimiter;
 use crate::repricing::RepricingService;
+use crate::sealed::SealedService;
 use crate::stock::StockService;
 use axum::Router;
 use check_stock_core::api::inventory_sync::InventorySyncClient;
@@ -38,6 +39,8 @@ pub struct AppState {
     pub inventory_sync: Option<Arc<InventorySyncClient>>,
     /// Precon EV data and its background jobs (shared by all users).
     pub precon: Arc<PreconService>,
+    /// Sealed EV data and its background jobs (shared by all users).
+    pub sealed: Arc<SealedService>,
     /// Market data of the stock (price movers, mispricing), shared by all.
     pub market: Arc<MarketService>,
     /// Where the caches live (`<data>/cache`).
@@ -66,6 +69,7 @@ impl AppState {
         let cache_root = crate::config::cache_root_in(&data_dir);
         let cards = CardLookup::new(&cache_root);
         let precon = PreconService::new(&cache_root, None, MtgjsonClient::default());
+        let sealed = SealedService::new(&cache_root, None, MtgjsonClient::default());
         let bulk = BulkService::new(&cache_root);
         Ok(Self {
             db,
@@ -76,6 +80,7 @@ impl AppState {
             cards: Arc::new(cards),
             inventory_sync: None,
             precon: Arc::new(precon),
+            sealed: Arc::new(sealed),
             market: Arc::new(MarketService::new(None)),
             cache_root: Arc::new(cache_root),
             stock: Arc::new(StockService::default()),
@@ -92,11 +97,16 @@ impl AppState {
     }
 
     /// Asks the inventory_sync server at `url` for Cardmarket prices (also
-    /// for the precon EV, which then uses MTGJSON's real address).
+    /// for the precon and sealed EV, which then use MTGJSON's real address).
     pub fn with_inventory_sync(mut self, url: Option<&str>) -> Self {
         let client = url.map(InventorySyncClient::new);
         self.inventory_sync = client.clone().map(Arc::new);
         self.precon = Arc::new(PreconService::new(
+            &self.cache_root,
+            client.clone(),
+            MtgjsonClient::default(),
+        ));
+        self.sealed = Arc::new(SealedService::new(
             &self.cache_root,
             client.clone(),
             MtgjsonClient::default(),
@@ -120,6 +130,12 @@ impl AppState {
     /// Uses `precon` for the precon EV (tests: fake tracker and MTGJSON).
     pub fn with_precon(mut self, precon: PreconService) -> Self {
         self.precon = Arc::new(precon);
+        self
+    }
+
+    /// Uses `sealed` for the sealed EV (tests: fake tracker and MTGJSON).
+    pub fn with_sealed(mut self, sealed: SealedService) -> Self {
+        self.sealed = Arc::new(sealed);
         self
     }
 }
@@ -224,14 +240,16 @@ where
         config.allowed_hosts.hosts().join(", ")
     );
     on_ready(addr);
-    let (precon, market, bulk) = (
+    let (precon, sealed, market, bulk) = (
         state.precon.clone(),
+        state.sealed.clone(),
         state.market.clone(),
         state.bulk.clone(),
     );
     serve(listener, http::router(state), shutdown).await?;
     // Background jobs stop at their next check; `main` waits only briefly.
     precon.shutdown();
+    sealed.shutdown();
     market.shutdown();
     bulk.shutdown();
     log::info!("Stopped");

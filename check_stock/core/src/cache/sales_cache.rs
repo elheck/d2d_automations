@@ -39,10 +39,18 @@ pub struct SalesCache {
 impl SalesCache {
     /// Folder of this cache inside the application's cache root.
     pub const DIR_NAME: &'static str = "precon_sales";
+    /// Folder of the sealed EV's own sales cache (its card set differs, and
+    /// both loads may run at the same time).
+    pub const SEALED_DIR_NAME: &'static str = "sealed_sales";
 
     /// The sales cache inside the application's cache root (`<root>/precon_sales`).
     pub fn in_root(cache_root: &std::path::Path) -> Self {
         Self::with_dir(cache_root.join(Self::DIR_NAME))
+    }
+
+    /// The sealed EV's sales cache (`<root>/sealed_sales`).
+    pub fn sealed_in_root(cache_root: &std::path::Path) -> Self {
+        Self::with_dir(cache_root.join(Self::SEALED_DIR_NAME))
     }
 
     /// Create a cache rooted at the given directory (used by tests).

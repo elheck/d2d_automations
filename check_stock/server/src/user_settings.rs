@@ -21,6 +21,8 @@ pub enum Setting {
     BuyHelper,
     /// The precon EV's price columns, cutoff, foil check and sorting.
     PreconEv,
+    /// The sealed EV's price columns, cutoff, foil check, sorting and filter.
+    SealedEv,
 }
 
 impl Setting {
@@ -28,6 +30,7 @@ impl Setting {
         match self {
             Setting::BuyHelper => "buy_helper",
             Setting::PreconEv => "precon_ev",
+            Setting::SealedEv => "sealed_ev",
         }
     }
 }

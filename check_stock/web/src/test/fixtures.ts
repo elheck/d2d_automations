@@ -149,6 +149,15 @@ export const catalog: PermissionInfo[] = [
     requires: [],
   },
   {
+    key: "sealed_ev.use",
+    label: "Sealed EV",
+    description:
+      "Rank booster boxes, packs, bundles and prerelease kits by the expected value of their singles against the sealed price. Loading the data downloads from MTGJSON and the price tracker for everyone; each user's settings are saved.",
+    group: "tools",
+    group_label: "Tools",
+    requires: [],
+  },
+  {
     key: "buy_helper.use",
     label: "Buy Helper",
     description:
@@ -178,6 +187,8 @@ export const helper: MeResponse = { username: "helper", display_name: "Helper", 
 export const buyer: MeResponse = { username: "buyer", display_name: "Buyer", permissions: ["buy_helper.use"] };
 
 export const analyst: MeResponse = { username: "analyst", display_name: "Analyst", permissions: ["precon_ev.use"] };
+
+export const opener: MeResponse = { username: "opener", display_name: "Opener", permissions: ["sealed_ev.use"] };
 
 export const reporter: MeResponse = { username: "reporter", display_name: "Reporter", permissions: ["analysis.view"] };
 

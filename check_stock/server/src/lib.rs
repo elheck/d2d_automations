@@ -38,6 +38,7 @@ pub mod precon;
 pub mod probe;
 pub mod rate_limit;
 pub mod repricing;
+pub mod sealed;
 pub mod sessions;
 pub mod stock;
 pub mod user_settings;

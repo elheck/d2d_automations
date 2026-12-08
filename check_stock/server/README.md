@@ -8,7 +8,7 @@ and admin commands.
 Status: foundation done (steps 1a–1c: server, login, users with
 fine-grained permissions, audit log, and the [web UI](../web/) built into the
 binary); ported screens: the singles listing (2a), the buy helper (2b),
-precon EV (2c), the reports restock (3a), price movers (3b),
+precon EV (2c), sealed EV, the reports restock (3a), price movers (3b),
 mispricing (3c), stock analysis (3d) and bin analysis with move lists (3e),
 the inventory import with the start page's digest (4a), Search with
 discards, the Stock Checker and Picking (4b), and lot-cost editing and Bulk
@@ -126,6 +126,10 @@ standard input; passwords are never command-line arguments.
 | `GET /api/precon-ev/ranking?field=&sealed_field=&cutoff=&foil_needs_sales=&sort=&desc=&filter=&hide_no_decklist=` | Precon EV | one row per precon (EV, ratio, Liquid EV, Top 5, coverage, notes), sorted and filtered by core; 409 `not_loaded` before the first load |
 | `GET /api/precon-ev/products/{id}?field=&sealed_field=&cutoff=&foil_needs_sales=` | Precon EV | the product's figures and every card line (rank, Top 5, unit and line price, sales days, note) per deck |
 | `GET /api/precon-ev/products/{id}/history?…` | Precon EV | weekly EV, sealed price and Top 5 since the release (at most 52 weeks) |
+| `GET /api/sealed-ev/status` | Sealed EV | like the precon status; `loaded` adds the products and how many have an EV, the first release date included, MTGJSON's product list version/date and the counts of set files loaded, missing and outdated |
+| `POST /api/sealed-ev/load` | Sealed EV | `{refresh_mtgjson}` → starts a load for everyone (202; `true` downloads the product list and every set file again). 429 `too_soon` within 30 s after the last load ended, 409 `not_configured` without a tracker |
+| `GET /api/sealed-ev/ranking?field=&sealed_field=&cutoff=&foil_needs_sales=&sort=&desc=&filter=&kind=&hide_unvalued=` | Sealed EV | one row per booster box, pack, bundle or prerelease kit (kind, EV, ratio, Liquid EV, EV per pack, coverage, notes); `kind` = `all`/`booster_box`/`booster_pack`/`bundle`/`prerelease_kit`; 409 `not_loaded` before the first load |
+| `GET /api/sealed-ev/products/{id}?field=&sealed_field=&cutoff=&foil_needs_sales=` | Sealed EV | the product's figures, each pack type with its sheets, the 25 cards that add most, promos, land packs, extras and the simulated value spread (2,000 openings, seeded by the product id; at most 2 simulations at a time) |
 | `GET /api/data-info` | logged in | how current the inventory data is: `copy_taken_at` (when the desktop copy was taken), `last_import` (day of the last inventory import), `inventory_version` + `updated_at` (change with every import, restore or desktop copy; the pages poll them every minute and offer the new data), `test_copy` (a desktop copy before cutover) |
 | `POST /api/digest` | logged in | records today's visit and returns what changed since the user's previous visit day (as the desktop's welcome line): sales, new listings, bulk lots and restock candidates only with "View reports", revenue only with "View revenue and costs" too; the day of the last import for everyone |
 | `POST /api/inventory/preview` | Import inventory | `{file_name, csv}` (at most 16 MB, 200,000 rows) → what the import would change: new / updated / gone listings, copies counted as sold, stock before → after, price changes; `blocked` (more than half the stock counted as sold), `unusual` (more than 3× the usual sales for the days since the last import, at least 10 copies), the usual pace, until when it can be confirmed (30 minutes). Keeps the check (file fingerprint, category, inventory version, numbers), not the rows |
@@ -175,6 +179,7 @@ standard input; passwords are never command-line arguments.
 | `GET /api/mispricing?field=&threshold=&filter=&sort=&desc=` | Mispricing report | every listing against the market (verdict, flags, momentum, action, 7/30-day change; first 300 of `total`), counts over all listings, the internal consistency conflicts (first 100 of `conflicts_total`); the money totals (`upside`, `excess`, `listed_value`, `market_value`) only with "View revenue and costs" |
 | `GET /api/stock-analysis` | View reports | stock overview, sales velocity, dead-stock aging, top lists, longest unsold, breakdowns and the purchase-lot table; `money` says whether the money figures (stock value, revenue, value per age bucket, lot value/revenue/cost/margin/payback, bulk-lot revenue) are in the answer: only with "View revenue and costs". Listing prices of single cards are always shown |
 | `GET` / `PUT /api/precon-ev/settings` | Precon EV | the user's price columns, cutoff, foil option, sorting and "hide without decklist" plus the `defaults` |
+| `GET` / `PUT /api/sealed-ev/settings` | Sealed EV | the user's price columns, cutoff, foil option, sorting, kind and "hide without EV" plus the `defaults` |
 
 State-changing requests (anything but `GET`) need the header
 `X-Check-Stock-CSRF: 1`. Errors are always
@@ -384,8 +389,8 @@ files are out of date.
   readers (SQLite read-only flag and `query_only`), WAL mode, 5 s busy
   timeout. All database work and password hashing run on blocking threads.
   Ctrl-C / SIGTERM finish the requests in flight before stopping.
-- **Background jobs** (`src/jobs.rs`): long work (the precon load and its
-  sales history) runs on the server once for all users, one run per kind at a
+- **Background jobs** (`src/jobs.rs`): long work (the precon and sealed
+  loads and their sales histories) runs on the server once for all users, one run per kind at a
   time; pages poll its status. A replaced run is cancelled and can no longer
   change the status. On Ctrl-C / SIGTERM running jobs are cancelled and the
   process waits at most 3 s for them.
@@ -405,6 +410,19 @@ files are out of date.
   failed decklist download shows no details. Decklists and the sealed index
   are cached in `<data-dir>/cache/mtgjson_v1/`, the daily sales stats in
   `<data-dir>/cache/precon_sales/` (the desktop app's layout).
+- **Sealed EV** (`src/sealed.rs`, owner's decisions 2026-12-08): MTGJSON only
+  at its fixed address; set files only for set codes from MTGJSON's own
+  data that are 2–8 ASCII letters/digits (others are refused, never cleaned
+  up), each at most 64 MB, at most 150 per load, 2 downloads at a time,
+  stored as a compact copy that is checked again when read. Prices come from
+  inventory_sync in the existing 10,000-id requests, the sales history in
+  the precon batches of 100 with pauses (own daily cache
+  `<data-dir>/cache/sealed_sales/`). One load at a time, the next 30 s after
+  the last one ended; shutdown cancels it between downloads. Errors shown to
+  users are shortened like the precon ones; which set files failed is only
+  logged. Value-spread simulations run on blocking threads, at most 2 at a
+  time, with fixed sizes; products with more than 1,000 packs are not
+  valued.
 - **Scryfall** (`src/cards.rs`): the browser never contacts Scryfall; the
   server looks a printing up once and keeps it in `<data-dir>/cache/`
   (`scryfall_cache.json`, `images/`, the desktop app's cache layout). Set
