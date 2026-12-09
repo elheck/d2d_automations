@@ -49,7 +49,7 @@ fn sync(conn: &mut Connection, cards: &[Card], date: &str) -> SyncStats {
 }
 
 fn record(conn: &mut Connection, price: f64, lines: &[(Card, i64)], date: &str) -> i64 {
-    record_bulk_lot_conn(conn, "100 Commons", price, lines, CAT, date).unwrap()
+    record_bulk_lot_conn(conn, "100 Commons", price, lines, &[], CAT, date).unwrap()
 }
 
 /// `(quantity, sold_quantity)` of product `id`.
@@ -69,6 +69,36 @@ fn pending(conn: &Connection, lot_id: i64) -> i64 {
         .find(|l| l.id == lot_id)
         .unwrap()
         .pending_copies
+}
+
+/// Records a lot with unlisted copies (`(purchase lot, copies)`).
+fn record_mixed(
+    conn: &mut Connection,
+    price: f64,
+    lines: &[(Card, i64)],
+    unlisted: &[(&str, i64)],
+    date: &str,
+) -> i64 {
+    record_bulk_lot_conn(
+        conn,
+        "100 Tokens",
+        price,
+        lines,
+        &unlisted_lines(unlisted),
+        CAT,
+        date,
+    )
+    .unwrap()
+}
+
+fn unlisted_lines(unlisted: &[(&str, i64)]) -> Vec<UnlistedCopies> {
+    unlisted
+        .iter()
+        .map(|(lot, copies)| UnlistedCopies {
+            purchase_lot: lot.to_string(),
+            copies: *copies,
+        })
+        .collect()
 }
 
 fn approx(a: f64, b: f64) -> bool {
@@ -132,7 +162,7 @@ fn record_rejects_invalid_lots_without_writing() {
     ];
     for (name, price, lines) in bad {
         assert!(
-            record_bulk_lot_conn(&mut conn, name, price, &lines, CAT, "2026-11-04").is_err(),
+            record_bulk_lot_conn(&mut conn, name, price, &lines, &[], CAT, "2026-11-04").is_err(),
             "{name:?} / {price} / {} lines must be rejected",
             lines.len()
         );
@@ -144,8 +174,153 @@ fn record_rejects_invalid_lots_without_writing() {
 fn record_trims_the_name_and_allows_a_free_lot() {
     let mut conn = test_conn();
     let c = card("1", 3, "0.10", "A-0-0-1-L1-R");
-    record_bulk_lot_conn(&mut conn, "  Freebies ", 0.0, &[(c, 1)], CAT, "2026-11-04").unwrap();
+    record_bulk_lot_conn(
+        &mut conn,
+        "  Freebies ",
+        0.0,
+        &[(c, 1)],
+        &[],
+        CAT,
+        "2026-11-04",
+    )
+    .unwrap();
     assert_eq!(list_bulk_lots_conn(&conn).unwrap()[0].name, "Freebies");
+}
+
+// ── Unlisted copies ──────────────────────────────────────────────────────────
+
+#[test]
+fn unlisted_copies_count_in_the_lot_but_are_never_pending() {
+    let mut conn = test_conn();
+    let a = card("1", 5, "0.10", "A-0-0-1-L1-R");
+    let id = record_mixed(
+        &mut conn,
+        10.0,
+        &[(a, 30)],
+        &[("L13", 50), ("L9", 20)],
+        "2026-11-04",
+    );
+
+    let lot = &list_bulk_lots_conn(&conn).unwrap()[0];
+    assert_eq!(
+        (lot.copies, lot.unlisted_copies, lot.total_copies()),
+        (30, 70, 100)
+    );
+    assert_eq!(
+        lot.pending_copies, 30,
+        "only inventory copies wait for an import"
+    );
+    assert!(
+        approx(lot.per_card(), 0.1),
+        "price split over all 100 copies"
+    );
+    assert!(
+        approx(lot.listed_value, 3.0),
+        "unlisted copies have no listed value"
+    );
+    assert_eq!(
+        bulk_lot_unlisted_conn(&conn, id).unwrap(),
+        unlisted_lines(&[("L9", 20), ("L13", 50)]),
+        "by lot number"
+    );
+    assert_eq!(bulk_lot_cards_conn(&conn, id).unwrap().len(), 1);
+    assert_eq!(pending_removals_conn(&conn, CAT).unwrap().len(), 1);
+}
+
+#[test]
+fn a_lot_of_only_unlisted_copies_is_allowed() {
+    let mut conn = test_conn();
+    let id = record_mixed(&mut conn, 5.0, &[], &[("L13", 100)], "2026-11-04");
+    let lot = &list_bulk_lots_conn(&conn).unwrap()[0];
+    assert_eq!(lot.id, id);
+    assert_eq!(
+        (lot.copies, lot.unlisted_copies, lot.pending_copies),
+        (0, 100, 0)
+    );
+    assert!(bulk_lot_cards_conn(&conn, id).unwrap().is_empty());
+}
+
+#[test]
+fn unlisted_copies_credit_their_purchase_lot() {
+    let mut conn = test_conn();
+    let a = card("1", 40, "0.10", "A-0-0-1-L1-R");
+    sync(&mut conn, std::slice::from_ref(&a), "2026-11-01");
+    record_mixed(&mut conn, 10.0, &[(a, 30)], &[("L13", 70)], "2026-11-02");
+
+    let lots = lot_breakdown_from(&conn).unwrap();
+    let l1 = lots.iter().find(|l| l.lot == "L1").unwrap();
+    let l13 = lots.iter().find(|l| l.lot == "L13").unwrap();
+    assert_eq!((l1.bulk_copies, l1.sold_copies), (30, 30));
+    assert!(approx(l1.bulk_revenue, 3.0), "{}", l1.bulk_revenue);
+    assert_eq!((l13.bulk_copies, l13.sold_copies), (70, 70));
+    assert!(approx(l13.bulk_revenue, 7.0) && approx(l13.sold_revenue, 7.0));
+    assert_eq!(l13.in_stock_copies, 0, "never in the stock");
+}
+
+#[test]
+fn unlisted_copies_count_in_the_totals_and_follow_a_price_change() {
+    let mut conn = test_conn();
+    visit_digest_conn(&conn, "2026-11-01").unwrap();
+    let a = card("1", 40, "0.10", "A-0-0-1-L1-R");
+    let id = record_mixed(&mut conn, 10.0, &[(a, 30)], &[("L13", 70)], "2026-11-02");
+    set_bulk_lot_price_conn(&conn, id, 20.0).unwrap();
+
+    let digest = visit_digest_conn(&conn, "2026-11-02").unwrap();
+    assert_eq!(digest.bulk_lots.copies, 100);
+    assert!(approx(digest.bulk_lots.revenue, 20.0));
+    let l13 = lot_breakdown_from(&conn)
+        .unwrap()
+        .into_iter()
+        .find(|l| l.lot == "L13")
+        .unwrap();
+    assert!(approx(l13.bulk_revenue, 14.0), "{}", l13.bulk_revenue);
+}
+
+#[test]
+fn deleting_a_lot_removes_its_unlisted_copies() {
+    let mut conn = test_conn();
+    let id = record_mixed(&mut conn, 5.0, &[], &[("L13", 100)], "2026-11-04");
+    delete_bulk_lot_conn(&mut conn, id).unwrap();
+    assert!(bulk_lot_unlisted_conn(&conn, id).unwrap().is_empty());
+    assert!(lot_breakdown_from(&conn).unwrap().is_empty());
+}
+
+#[test]
+fn invalid_unlisted_copies_are_refused_without_writing() {
+    let mut conn = test_conn();
+    let c = card("1", 3, "0.10", "A-0-0-1-L1-R");
+    let many: Vec<(String, i64)> = (1..=MAX_UNLISTED_LINES + 1)
+        .map(|n| (format!("L{n}"), 1))
+        .collect();
+    let many: Vec<(&str, i64)> = many.iter().map(|(l, n)| (l.as_str(), *n)).collect();
+    let bad: Vec<Vec<(&str, i64)>> = vec![
+        vec![("L13", 0)],
+        vec![("L13", -5)],
+        vec![("13", 5)],
+        vec![("L0", 5)],
+        vec![("", 5)],
+        vec![("L13; DROP", 5)],
+        vec![("L13", 5), ("L13", 5)],
+        vec![("L13", MAX_LOT_COPIES)],
+        vec![("L13", i64::MAX), ("L14", i64::MAX)],
+        many,
+    ];
+    for unlisted in bad {
+        assert!(
+            record_bulk_lot_conn(
+                &mut conn,
+                "Lot",
+                1.0,
+                &[(c.clone(), 1)],
+                &unlisted_lines(&unlisted),
+                CAT,
+                "2026-11-04"
+            )
+            .is_err(),
+            "{unlisted:?} must be rejected"
+        );
+    }
+    assert!(list_bulk_lots_conn(&conn).unwrap().is_empty());
 }
 
 // ── Sync: removals are not sales ─────────────────────────────────────────────

@@ -68,7 +68,11 @@ time of the data they use.
      neighbouring bins that can fill it. Equally good cards are drawn at
      random, never by name, and "Shuffle again" draws a different mix. A
      funnel names the rule that limits a lot that comes up short. Card
-     types come from Scryfall and are cached.
+     types come from Scryfall and are cached. **Unlisted cards:** cards
+     from a purchase lot that were never put into the inventory (e.g. 70
+     tokens from L13) are added as a count per purchase lot; the stock then
+     fills only the rest of the lot. A filter takes the stock from chosen
+     purchase lots only.
   2. **Pick:** a picture list in shelf order. "Replace" swaps a card you
      can't find for the next match.
   3. **Finish:** checks again that no other lot or discard took the copies,
@@ -76,7 +80,10 @@ time of the data they use.
      (negative quantities) to download again.
 
   The lot price counts as that day's revenue, split evenly across its cards,
-  each crediting its purchase lot. The cards never count as single sales.
+  unlisted ones included, each crediting its purchase lot (a stock card the
+  lot in its location, an unlisted card the lot it was entered with). A lot
+  of unlisted cards alone needs no picking and has no CSV. The cards never
+  count as single sales.
   They become **pending removals**: the first inventory import that sees
   them gone takes them out without recording a sale, so the order of the
   Powertools import and the next inventory import doesn't matter. The

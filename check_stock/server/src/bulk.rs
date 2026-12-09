@@ -17,6 +17,14 @@
 //! - Every change is a data change (banner, open import checks redone).
 //! - Card types come from Scryfall for cards of the stock only, as a shared
 //!   background job, cached in the data folder.
+//!
+//! Owner-confirmed (2026-12-09): a lot may also hold copies that were never
+//! in the inventory, as `(purchase lot, copies)` lines in the spec. They count
+//! in the lot size (the stock fills only the rest), share the lot price and
+//! credit their purchase lot (it must be one the data knows); stock copies
+//! keep crediting the lot of their own location. They get no picking line and
+//! no Powertools row. An optional filter takes stock from chosen purchase
+//! lots only.
 
 use crate::import::{prune_backups, unique_backup_path};
 use crate::jobs::{Job, JobStatus};
@@ -29,7 +37,10 @@ use check_stock_core::bulk_lot::{
 };
 use check_stock_core::cache::CardTypeCache;
 use check_stock_core::card_types::{lookup_types_from, LookupOutcome, LookupProgress, Printing};
-use check_stock_core::inventory_db::{listing_dates_conn, pending_removals_conn};
+use check_stock_core::inventory_db::{
+    is_lot_id, listing_dates_conn, lot_known_conn, pending_removals_conn, UnlistedCopies,
+    MAX_UNLISTED_LINES,
+};
 use chrono::{DateTime, NaiveDate, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -97,13 +108,33 @@ pub enum OrderKey {
     Random,
 }
 
+/// Most purchase lots the stock filter may name.
+pub const MAX_LOT_FILTER: usize = 50;
+
+/// Copies of a lot that were never in the inventory, from one purchase lot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct UnlistedLine {
+    /// Purchase lot (`L13`).
+    pub lot: String,
+    pub copies: u32,
+}
+
 /// What a lot is made of (the desktop's `LotSpec`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 #[ts(export)]
 pub struct SpecView {
-    /// Copies in the lot (1–1,000).
+    /// Copies in the lot (1–1,000), unlisted ones included.
     pub size: u32,
+    /// Copies that were never in the inventory, per purchase lot; the stock
+    /// fills only the rest. (Missing in drafts saved before 2026-12-09.)
+    #[serde(default)]
+    pub unlisted: Vec<UnlistedLine>,
+    /// Only stock from these purchase lots; empty = any.
+    #[serde(default)]
+    pub purchase_lots: Vec<String>,
     pub rarities: Vec<RarityKey>,
     pub card_type: CardTypeKey,
     pub exclude_basic_lands: bool,
@@ -210,6 +241,15 @@ impl From<&LotSpec> for SpecView {
     fn from(s: &LotSpec) -> Self {
         Self {
             size: u32::try_from(s.size).unwrap_or(u32::MAX),
+            unlisted: s
+                .unlisted
+                .iter()
+                .map(|u| UnlistedLine {
+                    lot: u.purchase_lot.clone(),
+                    copies: u32::try_from(u.copies).unwrap_or(0),
+                })
+                .collect(),
+            purchase_lots: s.purchase_lots.iter().cloned().collect(),
             rarities: s.rarities.iter().map(|r| rarity_key(*r)).collect(),
             card_type: card_type_key(s.card_type),
             exclude_basic_lands: s.exclude_basic_lands,
@@ -262,14 +302,47 @@ impl SpecView {
         if !(1..=1000).contains(&self.max_copies_per_name) {
             return Err("Copies per card name must be 1 to 1,000");
         }
-        if self.hits > self.size {
-            return Err("More guaranteed hits than cards in the lot");
+        if self.purchase_lots.len() > MAX_LOT_FILTER
+            || self.purchase_lots.iter().any(|l| !is_lot_id(l))
+        {
+            return Err("Too many or invalid purchase lots in the filter");
+        }
+        if self.unlisted.len() > MAX_UNLISTED_LINES {
+            return Err("At most 20 purchase lots of unlisted cards");
+        }
+        let mut seen = HashSet::new();
+        for line in &self.unlisted {
+            if !is_lot_id(&line.lot) || line.lot == "L0" {
+                return Err("Unlisted cards need a purchase lot like L13");
+            }
+            if line.copies == 0 {
+                return Err("Every purchase lot of unlisted cards needs at least one card");
+            }
+            if !seen.insert(line.lot.as_str()) {
+                return Err("A purchase lot is named twice among the unlisted cards");
+            }
+        }
+        let unlisted: u64 = self.unlisted.iter().map(|u| u64::from(u.copies)).sum();
+        if unlisted > u64::from(self.size) {
+            return Err("More unlisted cards than cards in the lot");
+        }
+        if u64::from(self.hits) > u64::from(self.size) - unlisted {
+            return Err("More guaranteed hits than cards from the stock");
         }
         if !self.hit_min_price.is_finite() || !(0.0..=100_000.0).contains(&self.hit_min_price) {
             return Err("The hit price must be 0 to 100,000 €");
         }
         Ok(LotSpec {
             size,
+            unlisted: self
+                .unlisted
+                .iter()
+                .map(|u| UnlistedCopies {
+                    purchase_lot: u.lot.clone(),
+                    copies: i64::from(u.copies),
+                })
+                .collect(),
+            purchase_lots: self.purchase_lots.iter().cloned().collect(),
             rarities: self
                 .rarities
                 .iter()
@@ -289,6 +362,17 @@ impl SpecView {
             seed: u64::from(self.seed),
         })
     }
+}
+
+/// The first purchase lot of the unlisted copies the data does not know
+/// (never held stock, no cost) — most likely a typo.
+pub fn unknown_unlisted_lot(conn: &Connection, spec: &LotSpec) -> rusqlite::Result<Option<String>> {
+    for line in &spec.unlisted {
+        if !lot_known_conn(conn, &line.purchase_lot)? {
+            return Ok(Some(line.purchase_lot.clone()));
+        }
+    }
+    Ok(None)
 }
 
 // ── Candidates, types, previews ────────────────────────────────────────────

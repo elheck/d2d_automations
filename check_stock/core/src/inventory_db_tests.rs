@@ -3360,3 +3360,21 @@ fn lot_costs_are_read_known_and_cleared() {
         assert!(!is_lot_id(bad), "{bad}");
     }
 }
+
+#[test]
+fn known_lots_come_from_stock_and_costs_in_lot_order() {
+    let mut conn = test_conn();
+    let cards: Vec<Card> = ["A-0-0-1-L10-R", "A-0-0-2-L2-R", "A-0-0-3-L0-R", "A-0-0-4"]
+        .iter()
+        .enumerate()
+        .map(|(i, location)| {
+            let mut card = make_card(&i.to_string(), "Alpha", "2");
+            card.location = Some(location.to_string());
+            card
+        })
+        .collect();
+    sync_inventory_conn(&mut conn, &cards, "2026-01-01").unwrap();
+    set_lot_cost_conn(&conn, "L13", 5.0, "2026-01-02").unwrap();
+    set_lot_cost_conn(&conn, "L2", 5.0, "2026-01-02").unwrap();
+    assert_eq!(known_lots_conn(&conn).unwrap(), ["L2", "L10", "L13"]);
+}

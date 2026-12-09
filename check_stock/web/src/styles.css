@@ -1521,6 +1521,12 @@ code {
 .stats[aria-busy="true"] .stat__value {
   opacity: 0.55;
 }
+.unlisted-line {
+  display: grid;
+  grid-template-columns: minmax(5rem, 1fr) minmax(7rem, 1.4fr) auto;
+  gap: 0.5rem;
+  align-items: center;
+}
 .bulk-start {
   display: flex;
   flex-wrap: wrap;

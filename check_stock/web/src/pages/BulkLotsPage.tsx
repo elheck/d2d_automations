@@ -2,7 +2,9 @@
 // rules (with a live preview), pick the cards from the shelves (on the
 // phone; "Replace" swaps a card you cannot find), finish the lot (its price
 // is booked as revenue, the cards are reserved until the next import, and
-// the TCG Powertools CSV downloads), and manage recorded lots.
+// the TCG Powertools CSV downloads), and manage recorded lots. A lot may
+// also hold cards that were never in the inventory ("unlisted", counted per
+// purchase lot): they need no picking and no CSV line.
 
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
@@ -24,7 +26,7 @@ import {
   useMe,
   useReplaceBulkPile,
 } from "../api/queries";
-import type { BulkLotView, BulkOptions, BulkPreview, DraftView, LotLine, SpecView } from "../api/types";
+import type { BulkLotView, BulkOptions, BulkPreview, DraftView, LotLine, SpecView, UnlistedLine } from "../api/types";
 import { Chip, Field, RuleGroup, Stat } from "../components/Controls";
 import { ErrorMessage } from "../components/ErrorMessage";
 import { JobProgress } from "../components/JobProgress";
@@ -38,12 +40,15 @@ import {
   CARD_TYPES,
   daysText,
   FOILS,
+  newUnlistedLine,
   ORDERS,
   parsePrice,
   pickedTotals,
   RARITIES,
   STATUS_LABELS,
   takenLines,
+  unlistedText,
+  unlistedTotal,
 } from "./bulkLots";
 import { typedCount } from "./inventoryImport";
 
@@ -162,6 +167,77 @@ function Funnel({ preview: p }: { preview: BulkPreview }) {
   );
 }
 
+/**
+ * Cards that were never put into the inventory, per purchase lot: they count
+ * in the lot and its price, but the stock fills only the rest.
+ */
+function UnlistedLines({
+  options,
+  spec,
+  onChange,
+}: {
+  options: BulkOptions;
+  spec: SpecView;
+  onChange: (change: Partial<SpecView>) => void;
+}) {
+  const lines = spec.unlisted;
+  const set = (i: number, change: Partial<UnlistedLine>) =>
+    onChange({ unlisted: lines.map((l, j) => (j === i ? { ...l, ...change } : l)) });
+  const next = newUnlistedLine(options.purchase_lots, lines, spec.size);
+  return (
+    <RuleGroup title="Unlisted cards">
+      <p className="rule-field__hint">
+        Cards from a purchase lot that were never put into the inventory. They count in the lot and share its price
+        (credited to their purchase lot), and need no picking.
+      </p>
+      {lines.map((l, i) => (
+        <div key={i} className="unlisted-line">
+          <select
+            className="rule-select"
+            aria-label={`Purchase lot ${i + 1}`}
+            value={l.lot}
+            onChange={(e) => set(i, { lot: e.target.value })}
+          >
+            {options.purchase_lots
+              .filter((lot) => lot === l.lot || !lines.some((u) => u.lot === lot))
+              .map((lot) => (
+                <option key={lot} value={lot}>
+                  {lot}
+                </option>
+              ))}
+          </select>
+          <NumberInput
+            id={`bulk-unlisted-${i}`}
+            value={l.copies}
+            onChange={(v) => set(i, { copies: v })}
+            unit="cards"
+          />
+          <button
+            type="button"
+            className="button button--ghost button--small"
+            aria-label={`Remove ${l.lot}`}
+            onClick={() => onChange({ unlisted: lines.filter((_, j) => j !== i) })}
+          >
+            Remove
+          </button>
+        </div>
+      ))}
+      {options.purchase_lots.length === 0 ? (
+        <p className="muted small">No purchase lots known yet (they come from the locations of the inventory).</p>
+      ) : (
+        <button
+          type="button"
+          className="button button--small"
+          disabled={next === null || lines.length >= options.max_unlisted_lines}
+          onClick={() => next && onChange({ unlisted: [...lines, next] })}
+        >
+          Add unlisted cards
+        </button>
+      )}
+    </RuleGroup>
+  );
+}
+
 function Choose({ options, hasDraft, onStart }: { options: BulkOptions; hasDraft: boolean; onStart: () => void }) {
   const [spec, setSpec] = useState<SpecView>(options.default_spec);
   const debounced = useDebounced(spec, 400);
@@ -197,6 +273,8 @@ function Choose({ options, hasDraft, onStart }: { options: BulkOptions; hasDraft
                   onClick={() =>
                     setSpec((s) => ({
                       ...preset.spec,
+                      unlisted: s.unlisted,
+                      purchase_lots: s.purchase_lots,
                       excluded_conditions: s.excluded_conditions,
                       excluded_languages: s.excluded_languages,
                       foil: s.foil,
@@ -213,10 +291,27 @@ function Choose({ options, hasDraft, onStart }: { options: BulkOptions; hasDraft
           </RuleGroup>
 
           <RuleGroup title="Lot">
-            <Field label="Cards in the lot" htmlFor="bulk-size">
+            <Field label="Cards in the lot" htmlFor="bulk-size" hint="Unlisted cards included.">
               <NumberInput id="bulk-size" value={spec.size} onChange={(v) => update({ size: v })} unit="cards" />
             </Field>
+            {options.purchase_lots.length > 0 && (
+              <Field label="Stock only from purchase lots" hint="None highlighted = any lot.">
+                <div className="chip-row">
+                  {options.purchase_lots.map((lot) => (
+                    <Chip
+                      key={lot}
+                      on={spec.purchase_lots.includes(lot)}
+                      onClick={() => update({ purchase_lots: toggle(spec.purchase_lots, lot) })}
+                    >
+                      {lot}
+                    </Chip>
+                  ))}
+                </div>
+              </Field>
+            )}
           </RuleGroup>
+
+          <UnlistedLines options={options} spec={spec} onChange={update} />
 
           <RuleGroup title="Cards">
             <Field label="Rarity">
@@ -375,11 +470,14 @@ function Choose({ options, hasDraft, onStart }: { options: BulkOptions; hasDraft
             <>
               <div className="stats" role="group" aria-label="The lot" aria-busy={preview.isFetching}>
                 <Stat
-                  label="Cards"
+                  label={p.unlisted > 0 ? "From stock" : "Cards"}
                   value={`${formatCount(p.summary.copies)} / ${formatCount(p.size)}`}
                   sub={`${formatCount(p.summary.distinct_names)} different names`}
                   tone={p.summary.copies >= p.size ? "good" : "warning"}
                 />
+                {p.unlisted > 0 && (
+                  <Stat label="Unlisted" value={formatCount(p.unlisted)} sub={unlistedText(spec.unlisted)} />
+                )}
                 <Stat
                   label="Single value"
                   value={formatEuro(p.summary.listed_value)}
@@ -445,7 +543,11 @@ function Choose({ options, hasDraft, onStart }: { options: BulkOptions; hasDraft
                 <button
                   type="button"
                   className="button button--primary"
-                  disabled={p.summary.copies === 0 || make.isPending || preview.isFetching}
+                  disabled={
+                    (p.summary.copies === 0 && !(p.size === 0 && p.unlisted > 0)) ||
+                    make.isPending ||
+                    preview.isFetching
+                  }
                   onClick={() => make.mutate(spec, { onSuccess: onStart })}
                 >
                   {hasDraft ? "Replace the lot in progress and pick" : "Start picking"}
@@ -528,9 +630,17 @@ function Pick({ draft, options, onFinished }: { draft: DraftView; options?: Bulk
   const t = pickedTotals(draft.lines);
   const taken = takenLines(draft.lines);
   const shown = draft.lines.filter((l) => showPicked || !l.picked);
+  const unlisted = unlistedTotal(draft.spec.unlisted);
+  const ready = t.lines > 0 || (draft.lines.length === 0 && unlisted > 0);
 
   return (
     <>
+      {unlisted > 0 && (
+        <p className="notice">
+          Plus {formatCount(unlisted)} unlisted {unlisted === 1 ? "card" : "cards"} ({unlistedText(draft.spec.unlisted)}
+          ): add them to the lot yourself, no picking needed.
+        </p>
+      )}
       {draft.gone > 0 && (
         <p className="notice notice--warning">
           {draft.gone} {draft.gone === 1 ? "card is" : "cards are"} no longer in the stock (a new import) and left out.
@@ -569,7 +679,7 @@ function Pick({ draft, options, onFinished }: { draft: DraftView; options?: Bulk
             <button
               type="button"
               className="button button--primary"
-              disabled={t.lines === 0}
+              disabled={!ready}
               onClick={() => setFinishing(true)}
             >
               Finish the lot…
@@ -697,6 +807,9 @@ function FinishDialog({
   const [priceText, setPriceText] = useState("");
   const price = parsePrice(priceText);
   const t = pickedTotals(draft.lines);
+  const unlisted = unlistedTotal(draft.spec.unlisted);
+  const total = t.copies + unlisted;
+  const withCsv = t.copies > 0;
   const valid = name.trim().length > 0 && price !== null && price <= maxPrice;
 
   return (
@@ -712,7 +825,7 @@ function FinishDialog({
               onSuccess: (result) => {
                 markSeen(result.data_version);
                 void queryClient.invalidateQueries();
-                void downloadBulkCsv(result.id).then(saveDownload);
+                if (result.csv_available) void downloadBulkCsv(result.id).then(saveDownload);
                 onFinished();
               },
             },
@@ -733,18 +846,22 @@ function FinishDialog({
           />
         </label>
         <p>
-          {formatCount(t.copies)} picked copies in {t.lines} lines, listed at {formatEuro(t.listedValue)}
-          {price !== null && t.copies > 0 && ` · ${formatEuro(price / t.copies)} per card`}.
+          {withCsv &&
+            `${formatCount(t.copies)} picked copies in ${t.lines} lines, listed at ${formatEuro(t.listedValue)}`}
+          {withCsv && unlisted > 0 && " + "}
+          {unlisted > 0 && `${formatCount(unlisted)} unlisted (${unlistedText(draft.spec.unlisted)})`}
+          {price !== null && total > 0 && ` · ${formatEuro(price / total)} per card`}.
         </p>
         <p className="muted small">
-          Only the cards marked as picked go into the lot. Finishing books the price as today&apos;s revenue, reserves
-          the cards until the next import takes them out, takes a backup, and downloads the TCG Powertools CSV: import
-          it in Powertools to remove the cards from Cardmarket.
+          {withCsv
+            ? "Only the cards marked as picked go into the lot. Finishing books the price as today's revenue, reserves the cards until the next import takes them out, takes a backup, and downloads the TCG Powertools CSV: import it in Powertools to remove the cards from Cardmarket."
+            : "Finishing books the price as today's revenue and takes a backup. The stock does not change, so there is no CSV."}
+          {unlisted > 0 && " Each unlisted card credits its purchase lot with its share of the price."}
         </p>
         <ErrorMessage error={finish.error} />
         <div className="import-actions">
           <button type="submit" className="button button--primary" disabled={!valid || finish.isPending}>
-            {finish.isPending ? "Recording…" : "Record the lot and download the CSV"}
+            {finish.isPending ? "Recording…" : withCsv ? "Record the lot and download the CSV" : "Record the lot"}
           </button>
           <button type="button" className="button button--ghost" onClick={onClose}>
             Cancel
@@ -795,7 +912,8 @@ function History() {
                 <td className="nowrap">{l.created_at}</td>
                 <td>{l.name}</td>
                 <td className="num">
-                  ×{l.copies}
+                  ×{l.copies + l.unlisted_copies}
+                  {l.unlisted_copies > 0 && <span className="muted small"> ({l.unlisted_copies} unlisted)</span>}
                   {l.pending_copies > 0 && <span className="muted small"> ({l.pending_copies} pending)</span>}
                 </td>
                 <td className={l.status === "overdue" ? "change--down" : undefined}>{STATUS_LABELS[l.status]}</td>
@@ -858,7 +976,14 @@ function LotCards({ id, onClose }: { id: number; onClose: () => void }) {
     <Modal title={`Cards of lot ${id}`} onClose={onClose}>
       <ErrorMessage error={cards.error} />
       <ul className="selection-list">
-        {cards.data?.map((c, i) => (
+        {cards.data?.unlisted.map((u) => (
+          <li key={`unlisted-${u.lot}`}>
+            <span>
+              ×{u.copies} unlisted cards from {u.lot}
+            </span>
+          </li>
+        ))}
+        {cards.data?.cards.map((c, i) => (
           <li key={`${i}-${c.name}`}>
             <span>
               ×{c.copies} {c.name} ({c.set_name}, {c.condition}, {c.language}) · {c.location || "—"}

@@ -5,7 +5,7 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClie
 import { api, ApiError, download } from "./client";
 import type {
   AuditPage,
-  BulkLotCardView,
+  BulkLotContents,
   JobStatus,
   BulkLotView,
   BulkOptions,
@@ -1078,7 +1078,7 @@ export function useBulkHistory() {
 export function useBulkLotCards(id: number | null) {
   return useQuery({
     queryKey: [...keys.bulkCards, id],
-    queryFn: () => api.get<BulkLotCardView[]>(`/api/bulk-lots/${id}/cards`),
+    queryFn: () => api.get<BulkLotContents>(`/api/bulk-lots/${id}/cards`),
     enabled: id !== null,
   });
 }

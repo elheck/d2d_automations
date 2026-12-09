@@ -9,6 +9,12 @@
 //!   snapshots, the welcome digest) but never towards per-card sales signals
 //!   (`sold_events`, `sold_quantity`, restock candidates): one cent per common
 //!   says nothing about what the card sells for as a single.
+//! - **Unlisted copies.** A lot may also hold copies that were never in the
+//!   inventory (e.g. 70 tokens from purchase lot `L13` that were not worth
+//!   listing). They are stored as `(purchase lot, copies)` lines in
+//!   `bulk_lot_unlisted`, share the lot price like every other copy and
+//!   credit their purchase lot, but never touch stock: no pending removal,
+//!   no picking, no Powertools line.
 //! - **Stock.** The copies are *not* taken out of `inventory_cards` right away.
 //!   Each one becomes a pending removal, and the next sync that sees the copies
 //!   gone (after the TCG Powertools CSV was imported and a fresh export loaded)
@@ -52,6 +58,13 @@ pub(super) const BULK_LOTS_DDL: &str = "
     CREATE INDEX IF NOT EXISTS idx_bulk_lot_cards_lot ON bulk_lot_cards (bulk_lot_id);
     CREATE INDEX IF NOT EXISTS idx_bulk_lot_cards_variant
         ON bulk_lot_cards (category, cardmarket_id, condition, language, is_foil, is_signed);
+    CREATE TABLE IF NOT EXISTS bulk_lot_unlisted (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        bulk_lot_id  INTEGER NOT NULL,
+        purchase_lot TEXT NOT NULL,
+        copies       INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_bulk_lot_unlisted_lot ON bulk_lot_unlisted (bulk_lot_id);
 ";
 
 /// Longest accepted lot name, in characters.
@@ -60,6 +73,17 @@ pub const MAX_LOT_NAME_CHARS: usize = 120;
 pub const MAX_LOT_PRICE_EUR: f64 = 100_000.0;
 /// Most copies one lot may contain.
 pub const MAX_LOT_COPIES: i64 = 10_000;
+/// Most unlisted lines (purchase lots) one lot may name.
+pub const MAX_UNLISTED_LINES: usize = 20;
+
+/// Copies of a bulk lot that were never in the inventory, all from one
+/// purchase lot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnlistedCopies {
+    /// Purchase lot they came from (`L13`).
+    pub purchase_lot: String,
+    pub copies: i64,
+}
 
 /// One built bulk lot, as listed in the history.
 #[derive(Debug, Clone, PartialEq)]
@@ -70,17 +94,26 @@ pub struct BulkLotSummary {
     pub created_at: String,
     /// Sale price of the whole lot, in EUR.
     pub price: f64,
+    /// Copies taken from the inventory.
     pub copies: i64,
+    /// Copies that were never in the inventory (see [`UnlistedCopies`]).
+    pub unlisted_copies: i64,
     /// Copies no sync has seen leave the inventory yet.
     pub pending_copies: i64,
-    /// What the copies were listed at as singles (Σ listed price × copies).
+    /// What the inventory copies were listed at as singles (Σ listed price ×
+    /// copies).
     pub listed_value: f64,
 }
 
 impl BulkLotSummary {
-    /// Revenue booked per copy (the lot price split evenly).
+    /// Every copy of the lot, inventory and unlisted.
+    pub fn total_copies(&self) -> i64 {
+        self.copies + self.unlisted_copies
+    }
+
+    /// Revenue booked per copy (the lot price split evenly over all copies).
     pub fn per_card(&self) -> f64 {
-        per_card_share(self.price, self.copies)
+        per_card_share(self.price, self.total_copies())
     }
 }
 
@@ -171,7 +204,7 @@ impl InventoryDb {
         category: &str,
     ) -> DbResult<i64> {
         let mut conn = self.open()?;
-        record_bulk_lot_conn(&mut conn, name, price, cards, category, &today_date())
+        record_bulk_lot_conn(&mut conn, name, price, cards, &[], category, &today_date())
     }
 }
 
@@ -181,28 +214,65 @@ pub(super) fn record_bulk_lot_conn(
     name: &str,
     price: f64,
     cards: &[(Card, i64)],
+    unlisted: &[UnlistedCopies],
     category: &str,
     today: &str,
 ) -> DbResult<i64> {
     let tx = conn.transaction()?;
-    let lot_id = record_bulk_lot_in_tx(&tx, name, price, cards, category, today)?;
+    let lot_id = record_bulk_lot_in_tx(&tx, name, price, cards, unlisted, category, today)?;
     tx.commit()?;
     Ok(lot_id)
 }
 
+/// Checks unlisted lines: a purchase lot id (not `L0`, the catch-all for
+/// stock without a purchase), at least one copy, each lot once.
+fn validate_unlisted(unlisted: &[UnlistedCopies]) -> DbResult<()> {
+    if unlisted.len() > MAX_UNLISTED_LINES {
+        return Err(invalid(format!(
+            "{} purchase lots of unlisted copies; at most {MAX_UNLISTED_LINES} are allowed",
+            unlisted.len()
+        )));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for line in unlisted {
+        if !super::is_lot_id(&line.purchase_lot) || line.purchase_lot == "L0" {
+            return Err(invalid(format!(
+                "'{}' is not a purchase lot",
+                line.purchase_lot
+            )));
+        }
+        if line.copies <= 0 {
+            return Err(invalid(format!(
+                "{} unlisted copies from {} — every line needs at least one copy",
+                line.copies, line.purchase_lot
+            )));
+        }
+        if !seen.insert(line.purchase_lot.as_str()) {
+            return Err(invalid(format!(
+                "{} is named twice among the unlisted copies",
+                line.purchase_lot
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// [`InventoryDb::record_bulk_lot`] inside the caller's transaction (the
-/// server checks availability first and records more in it).
+/// server checks availability first and records more in it). `unlisted` are
+/// copies that were never in the inventory; a lot may consist of them alone.
 pub fn record_bulk_lot_in_tx(
     tx: &rusqlite::Transaction<'_>,
     name: &str,
     price: f64,
     cards: &[(Card, i64)],
+    unlisted: &[UnlistedCopies],
     category: &str,
     today: &str,
 ) -> DbResult<i64> {
     let name = validated_name(name)?;
     validate_price(price)?;
-    if cards.is_empty() {
+    validate_unlisted(unlisted)?;
+    if cards.is_empty() && unlisted.is_empty() {
         return Err(invalid("the lot contains no cards".to_string()));
     }
     if let Some((card, copies)) = cards.iter().find(|(_, copies)| *copies <= 0) {
@@ -211,7 +281,12 @@ pub fn record_bulk_lot_in_tx(
             card.name
         )));
     }
-    let total: i64 = cards.iter().map(|(_, copies)| copies).sum();
+    let total: i64 = cards
+        .iter()
+        .map(|(_, copies)| copies)
+        .chain(unlisted.iter().map(|u| &u.copies))
+        .try_fold(0i64, |sum, n| sum.checked_add(*n))
+        .unwrap_or(i64::MAX);
     if total > MAX_LOT_COPIES {
         return Err(invalid(format!(
             "{total} copies in one lot; at most {MAX_LOT_COPIES} are allowed"
@@ -250,6 +325,12 @@ pub fn record_bulk_lot_in_tx(
                 parse_csv_price(&card.price).unwrap_or(0.0),
             ])?;
         }
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO bulk_lot_unlisted (bulk_lot_id, purchase_lot, copies) VALUES (?1, ?2, ?3)",
+        )?;
+        for line in unlisted {
+            stmt.execute(params![lot_id, line.purchase_lot, line.copies])?;
+        }
     }
     log::info!("Bulk lot #{lot_id} '{name}' recorded: {total} copies for €{price:.2}");
     Ok(lot_id)
@@ -266,12 +347,16 @@ impl InventoryDb {
 pub fn list_bulk_lots_conn(conn: &Connection) -> DbResult<Vec<BulkLotSummary>> {
     conn.prepare(
         "SELECT l.id, l.name, l.created_at, l.price,
-                COALESCE(SUM(c.copies), 0),
-                COALESCE(SUM(c.pending_copies), 0),
-                COALESCE(SUM(c.copies * c.listed_price), 0.0)
+                COALESCE(c.copies, 0),
+                COALESCE(c.pending, 0),
+                COALESCE(c.listed_value, 0.0),
+                COALESCE(u.copies, 0)
          FROM bulk_lots l
-         LEFT JOIN bulk_lot_cards c ON c.bulk_lot_id = l.id
-         GROUP BY l.id
+         LEFT JOIN (SELECT bulk_lot_id, SUM(copies) AS copies, SUM(pending_copies) AS pending,
+                           SUM(copies * listed_price) AS listed_value
+                    FROM bulk_lot_cards GROUP BY bulk_lot_id) c ON c.bulk_lot_id = l.id
+         LEFT JOIN (SELECT bulk_lot_id, SUM(copies) AS copies
+                    FROM bulk_lot_unlisted GROUP BY bulk_lot_id) u ON u.bulk_lot_id = l.id
          ORDER BY l.created_at DESC, l.id DESC",
     )?
     .query_map([], |r| {
@@ -283,9 +368,32 @@ pub fn list_bulk_lots_conn(conn: &Connection) -> DbResult<Vec<BulkLotSummary>> {
             copies: r.get(4)?,
             pending_copies: r.get(5)?,
             listed_value: r.get(6)?,
+            unlisted_copies: r.get(7)?,
         })
     })?
     .collect()
+}
+
+/// The unlisted copies of one lot, by purchase lot number.
+pub fn bulk_lot_unlisted_conn(conn: &Connection, lot_id: i64) -> DbResult<Vec<UnlistedCopies>> {
+    let mut lines: Vec<UnlistedCopies> = conn
+        .prepare(
+            "SELECT purchase_lot, copies FROM bulk_lot_unlisted WHERE bulk_lot_id = ?1 ORDER BY id",
+        )?
+        .query_map(params![lot_id], |r| {
+            Ok(UnlistedCopies {
+                purchase_lot: r.get(0)?,
+                copies: r.get(1)?,
+            })
+        })?
+        .collect::<DbResult<_>>()?;
+    lines.sort_by_key(|l| {
+        l.purchase_lot
+            .get(1..)
+            .and_then(|n| n.parse::<u64>().ok())
+            .unwrap_or(u64::MAX)
+    });
+    Ok(lines)
 }
 
 impl InventoryDb {
@@ -382,6 +490,10 @@ pub fn delete_bulk_lot_in_tx(tx: &rusqlite::Transaction<'_>, lot_id: i64) -> DbR
         "DELETE FROM bulk_lot_cards WHERE bulk_lot_id = ?1",
         params![lot_id],
     )?;
+    tx.execute(
+        "DELETE FROM bulk_lot_unlisted WHERE bulk_lot_id = ?1",
+        params![lot_id],
+    )?;
     let deleted = tx.execute("DELETE FROM bulk_lots WHERE id = ?1", params![lot_id])?;
     if deleted == 0 {
         return Err(rusqlite::Error::QueryReturnedNoRows);
@@ -458,18 +570,27 @@ pub fn listing_dates_conn(conn: &Connection, category: &str) -> DbResult<HashMap
     .collect()
 }
 
-/// Bulk-lot revenue per purchase lot: `lot → (copies, revenue)`. Each copy
-/// earns its lot's price split evenly across the lot's copies.
+/// Copies of every lot, inventory and unlisted alike (`bulk_lot_id`,
+/// `purchase_lot`, `copies`) — the base of all money figures.
+const ALL_COPIES: &str = "
+    SELECT bulk_lot_id, purchase_lot, copies FROM bulk_lot_cards
+    UNION ALL
+    SELECT bulk_lot_id, purchase_lot, copies FROM bulk_lot_unlisted";
+
+/// Bulk-lot revenue per purchase lot: `lot → (copies, revenue)`. Each copy,
+/// unlisted ones included, earns its purchase lot the lot price split evenly
+/// across all of the lot's copies.
 pub(super) fn revenue_by_purchase_lot(conn: &Connection) -> DbResult<HashMap<String, (i64, f64)>> {
-    conn.prepare(
-        "SELECT c.purchase_lot, SUM(c.copies), SUM(c.copies * l.price / t.total)
-         FROM bulk_lot_cards c
+    conn.prepare(&format!(
+        "WITH c AS ({ALL_COPIES})
+         SELECT c.purchase_lot, SUM(c.copies), SUM(c.copies * l.price / t.total)
+         FROM c
          JOIN bulk_lots l ON l.id = c.bulk_lot_id
-         JOIN (SELECT bulk_lot_id, SUM(copies) AS total
-               FROM bulk_lot_cards GROUP BY bulk_lot_id) t ON t.bulk_lot_id = c.bulk_lot_id
+         JOIN (SELECT bulk_lot_id, SUM(copies) AS total FROM c GROUP BY bulk_lot_id) t
+           ON t.bulk_lot_id = c.bulk_lot_id
          WHERE t.total > 0
-         GROUP BY c.purchase_lot",
-    )?
+         GROUP BY c.purchase_lot"
+    ))?
     .query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -486,11 +607,13 @@ pub(super) fn totals_between(
     until: Option<&str>,
 ) -> DbResult<BulkLotTotals> {
     conn.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(l.price), 0.0), COALESCE(SUM(t.copies), 0)
-         FROM bulk_lots l
-         LEFT JOIN (SELECT bulk_lot_id, SUM(copies) AS copies
-                    FROM bulk_lot_cards GROUP BY bulk_lot_id) t ON t.bulk_lot_id = l.id
-         WHERE (?1 IS NULL OR l.created_at > ?1) AND (?2 IS NULL OR l.created_at <= ?2)",
+        &format!(
+            "SELECT COUNT(*), COALESCE(SUM(l.price), 0.0), COALESCE(SUM(t.copies), 0)
+             FROM bulk_lots l
+             LEFT JOIN (SELECT bulk_lot_id, SUM(copies) AS copies
+                        FROM ({ALL_COPIES}) GROUP BY bulk_lot_id) t ON t.bulk_lot_id = l.id
+             WHERE (?1 IS NULL OR l.created_at > ?1) AND (?2 IS NULL OR l.created_at <= ?2)"
+        ),
         params![after, until],
         |r| {
             Ok(BulkLotTotals {

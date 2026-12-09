@@ -17,7 +17,7 @@ use crate::app::AppState;
 use crate::audit::{self, action, Actor};
 use crate::bulk::{
     self, backup, candidates, data_changed, delete_draft, draft_picks, load_draft, lookups,
-    preview, replace, save_draft, shortfalls, Draft, SpecView,
+    preview, replace, save_draft, shortfalls, unknown_unlisted_lot, Draft, SpecView, UnlistedLine,
 };
 use crate::http::ApiError;
 use crate::inventory_import::latest_version;
@@ -35,9 +35,9 @@ use check_stock_core::bulk_lot::{
 };
 use check_stock_core::cache::ImageCache;
 use check_stock_core::inventory_db::{
-    bulk_lot_cards_conn, delete_bulk_lot_in_tx, list_bulk_lots_conn, mark_bulk_lot_removed_conn,
-    record_bulk_lot_in_tx, set_bulk_lot_price_conn, BulkLotSummary, MAX_LOT_NAME_CHARS,
-    MAX_LOT_PRICE_EUR,
+    bulk_lot_cards_conn, bulk_lot_unlisted_conn, delete_bulk_lot_in_tx, known_lots_conn,
+    list_bulk_lots_conn, mark_bulk_lot_removed_conn, record_bulk_lot_in_tx,
+    set_bulk_lot_price_conn, BulkLotSummary, MAX_LOT_NAME_CHARS, MAX_LOT_PRICE_EUR,
 };
 use check_stock_core::precon_loader::local_date;
 use chrono::{NaiveDate, Utc};
@@ -106,6 +106,29 @@ fn not_found() -> ApiError {
 
 fn spec_of(view: &SpecView) -> Result<LotSpec, ApiError> {
     view.to_spec().map_err(|m| invalid("invalid_spec", m))
+}
+
+fn unknown_lot(lot: &str) -> ApiError {
+    invalid(
+        "unknown_lot",
+        format!("{lot} is not a purchase lot of your data (no stock ever, no cost)"),
+    )
+}
+
+/// Refuses unlisted copies from a purchase lot the data does not know.
+async fn check_unlisted_lots(state: &AppState, spec: &LotSpec) -> Result<(), ApiError> {
+    if spec.unlisted.is_empty() {
+        return Ok(());
+    }
+    let spec = spec.clone();
+    match state
+        .db
+        .read(move |conn| unknown_unlisted_lot(conn, &spec))
+        .await?
+    {
+        Some(lot) => Err(unknown_lot(&lot)),
+        None => Ok(()),
+    }
 }
 
 async fn required_source(state: &AppState) -> Result<Arc<Source>, ApiError> {
@@ -248,6 +271,10 @@ pub struct BulkOptions {
     pub conditions: Vec<String>,
     /// Languages of the stock, most copies first.
     pub languages: Vec<LanguageCount>,
+    /// Purchase lots the data knows (for unlisted cards and the lot filter),
+    /// in lot-number order.
+    pub purchase_lots: Vec<String>,
+    pub max_unlisted_lines: i64,
     pub max_lot_price: f64,
     pub max_name_chars: i64,
 }
@@ -285,7 +312,10 @@ async fn options(State(state): State<AppState>) -> Result<Json<BulkOptions>, Api
             (Some(SourceInfo::from(source.as_ref())), languages)
         }
     };
+    let purchase_lots = state.db.read(known_lots_conn).await?;
     Ok(Json(BulkOptions {
+        purchase_lots,
+        max_unlisted_lines: check_stock_core::inventory_db::MAX_UNLISTED_LINES as i64,
         source: source_info,
         default_spec: SpecView::from(&default),
         presets,
@@ -307,8 +337,10 @@ pub struct SpecRequest {
 #[ts(export)]
 pub struct BulkPreview {
     pub source: SourceInfo,
-    /// The lot size this preview was made for.
+    /// Copies the stock has to fill (the lot size minus `unlisted`).
     pub size: i64,
+    /// Copies that were never in the inventory.
+    pub unlisted: i64,
     pub funnel: FunnelView,
     pub lines: Vec<LotLine>,
     pub summary: LotSummaryView,
@@ -323,6 +355,7 @@ async fn preview_lot(
     ApiJson(request): ApiJson<SpecRequest>,
 ) -> Result<Json<BulkPreview>, ApiError> {
     let spec = spec_of(&request.spec)?;
+    check_unlisted_lots(&state, &spec).await?;
     let (source, candidates) = current(&state).await?;
     let bulk = state.bulk.clone();
     let view = blocking(move || {
@@ -330,9 +363,12 @@ async fn preview_lot(
         let (funnel, picks, summary) = preview(&candidates, &spec);
         BulkPreview {
             source: SourceInfo::from(source.as_ref()),
-            size: spec.size as i64,
+            size: spec.stock_size() as i64,
+            unlisted: spec.unlisted_copies() as i64,
             funnel: FunnelView {
-                bottleneck: funnel.bottleneck(spec.size).map(|s| s.label.clone()),
+                bottleneck: funnel
+                    .bottleneck(spec.stock_size())
+                    .map(|s| s.label.clone()),
                 steps: funnel
                     .steps
                     .iter()
@@ -454,6 +490,8 @@ async fn make_draft(
     ApiJson(request): ApiJson<SpecRequest>,
 ) -> Result<Json<DraftView>, ApiError> {
     let spec = spec_of(&request.spec)?;
+    check_unlisted_lots(&state, &spec).await?;
+    let unlisted_only = spec.stock_size() == 0;
     let (source, candidates) = current(&state).await?;
     let (draft, view) = blocking(move || {
         let (_, picks, _) = preview(&candidates, &spec);
@@ -468,7 +506,7 @@ async fn make_draft(
     })
     .await?;
     let view = view?;
-    if draft.picks.is_empty() {
+    if draft.picks.is_empty() && !unlisted_only {
         return Err(invalid("no_cards", "No card matches these rules"));
     }
     let id = user.id;
@@ -628,14 +666,21 @@ pub struct FinishRequest {
 pub struct FinishResult {
     pub id: i64,
     pub name: String,
+    /// Copies from the stock.
     pub copies: i64,
+    /// Copies that were never in the inventory.
+    pub unlisted_copies: i64,
     pub price: f64,
+    /// Whether a TCG Powertools CSV was kept (only with copies from the stock).
+    pub csv_available: bool,
     pub data_version: i64,
 }
 
 enum FinishRefusal {
     NoDraft,
     NothingPicked,
+    InvalidSpec(&'static str),
+    UnknownLot(String),
     StockChanged,
     Taken(usize),
     BackupFailed,
@@ -677,14 +722,26 @@ async fn finish_lot(
     let source = required_source(&state).await?;
     let db_path = state.db.path().to_path_buf();
     let (id, username) = (user.id, user.username.clone());
-    let lot_name = name.clone();
+    let lot_name = name;
     let outcome = state
         .db
         .write(move |conn| {
             let Some(draft) = load_draft(conn, id)? else {
                 return Ok(Err(FinishRefusal::NoDraft));
             };
-            if !draft.picks.iter().any(|p| p.picked) {
+            let spec = match draft.spec.to_spec() {
+                Ok(spec) => spec,
+                Err(m) => return Ok(Err(FinishRefusal::InvalidSpec(m))),
+            };
+            if let Some(lot) = unknown_unlisted_lot(conn, &spec)? {
+                return Ok(Err(FinishRefusal::UnknownLot(lot)));
+            }
+            // Stock lines must be marked as picked; a lot of unlisted cards
+            // alone has none.
+            let any_picked = draft.picks.iter().any(|p| p.picked);
+            if (!draft.picks.is_empty() && !any_picked)
+                || (draft.picks.is_empty() && spec.unlisted.is_empty())
+            {
                 return Ok(Err(FinishRefusal::NothingPicked));
             }
             // The stock seen must still be the stock (writer: nothing else
@@ -722,15 +779,27 @@ async fn finish_lot(
             let day = today.format("%Y-%m-%d").to_string();
             let now = Utc::now();
             let tx = conn.transaction()?;
-            let lot_id = record_bulk_lot_in_tx(&tx, &lot_name, price, &lines, CATEGORY, &day)?;
-            bulk::keep_csv(
+            let lot_id = record_bulk_lot_in_tx(
                 &tx,
-                lot_id,
-                &export_file_name(&lot_name, &day),
-                &powertools_csv(&lines),
+                &lot_name,
+                price,
+                &lines,
+                &spec.unlisted,
+                CATEGORY,
+                &day,
             )?;
+            let csv_available = !lines.is_empty();
+            if csv_available {
+                bulk::keep_csv(
+                    &tx,
+                    lot_id,
+                    &export_file_name(&lot_name, &day),
+                    &powertools_csv(&lines),
+                )?;
+            }
             data_changed(&tx, "bulk_lot.finished", now)?;
             let copies: i64 = lines.iter().map(|(_, c)| c).sum();
+            let unlisted_copies = spec.unlisted_copies() as i64;
             audit::record(
                 &tx,
                 now,
@@ -744,6 +813,10 @@ async fn finish_lot(
                     "name": lot_name,
                     "price": price,
                     "copies": copies,
+                    "unlisted": spec.unlisted.iter().map(|u| serde_json::json!({
+                        "lot": u.purchase_lot,
+                        "copies": u.copies,
+                    })).collect::<Vec<_>>(),
                     "backup": backup.file_name().map(|n| n.to_string_lossy().to_string()),
                     "cards": lines.iter().map(|(c, n)| serde_json::json!({
                         "name": c.name,
@@ -755,17 +828,19 @@ async fn finish_lot(
             )?;
             delete_draft(&tx, id)?;
             tx.commit()?;
-            Ok(Ok((lot_id, copies, latest_version(conn)?.0)))
+            Ok(Ok(FinishResult {
+                id: lot_id,
+                name: lot_name,
+                copies,
+                unlisted_copies,
+                price,
+                csv_available,
+                data_version: latest_version(conn)?.0,
+            }))
         })
         .await?;
     match outcome {
-        Ok((lot_id, copies, data_version)) => Ok(Json(FinishResult {
-            id: lot_id,
-            name,
-            copies,
-            price,
-            data_version,
-        })),
+        Ok(result) => Ok(Json(result)),
         Err(FinishRefusal::NoDraft) => Err(ApiError::new(
             StatusCode::NOT_FOUND,
             "no_draft",
@@ -775,6 +850,8 @@ async fn finish_lot(
             "nothing_picked",
             "Mark the cards you picked first: only those go into the lot",
         )),
+        Err(FinishRefusal::InvalidSpec(m)) => Err(invalid("invalid_spec", m)),
+        Err(FinishRefusal::UnknownLot(lot)) => Err(unknown_lot(&lot)),
         Err(FinishRefusal::StockChanged) => Err(stock_changed()),
         Err(FinishRefusal::Taken(n)) => Err(ApiError::conflict(
             "taken",
@@ -846,7 +923,10 @@ pub struct BulkLotView {
     pub name: String,
     /// `YYYY-MM-DD`.
     pub created_at: String,
+    /// Copies from the stock.
     pub copies: i64,
+    /// Copies that were never in the inventory.
+    pub unlisted_copies: i64,
     pub pending_copies: i64,
     pub status: LotStatus,
     /// What it sold for and the copies' listed value (only with the finish
@@ -891,6 +971,7 @@ async fn history(
                         name: l.name,
                         created_at: l.created_at,
                         copies: l.copies,
+                        unlisted_copies: l.unlisted_copies,
                         pending_copies: l.pending_copies,
                     })
                 })
@@ -916,22 +997,40 @@ pub struct BulkLotCardView {
     pub listed_price: f64,
 }
 
+/// A lot's content: the stock lines and the unlisted copies.
+#[derive(Debug, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct BulkLotContents {
+    pub cards: Vec<BulkLotCardView>,
+    pub unlisted: Vec<UnlistedLine>,
+}
+
 async fn lot_cards(
     State(state): State<AppState>,
     Path(id): Path<i64>,
-) -> Result<Json<Vec<BulkLotCardView>>, ApiError> {
-    let cards = state
+) -> Result<Json<BulkLotContents>, ApiError> {
+    let (cards, unlisted) = state
         .db
         .read(move |conn| {
             if !list_bulk_lots_conn(conn)?.iter().any(|l| l.id == id) {
                 return Ok(None);
             }
-            Ok(Some(bulk_lot_cards_conn(conn, id)?))
+            Ok(Some((
+                bulk_lot_cards_conn(conn, id)?,
+                bulk_lot_unlisted_conn(conn, id)?,
+            )))
         })
         .await?
         .ok_or_else(not_found)?;
-    Ok(Json(
-        cards
+    Ok(Json(BulkLotContents {
+        unlisted: unlisted
+            .into_iter()
+            .map(|u| UnlistedLine {
+                lot: u.purchase_lot,
+                copies: u32::try_from(u.copies).unwrap_or(u32::MAX),
+            })
+            .collect(),
+        cards: cards
             .into_iter()
             .map(|c| BulkLotCardView {
                 name: c.name,
@@ -947,7 +1046,7 @@ async fn lot_cards(
                 listed_price: c.listed_price,
             })
             .collect(),
-    ))
+    }))
 }
 
 #[derive(Debug, Deserialize, TS)]
@@ -1176,6 +1275,7 @@ async fn undo(
                 "name": lot.name,
                 "price": lot.price,
                 "copies": lot.copies,
+                "unlisted_copies": lot.unlisted_copies,
                 "pending_copies": lot.pending_copies,
                 "removed_copies": removed,
                 "backup": backup,

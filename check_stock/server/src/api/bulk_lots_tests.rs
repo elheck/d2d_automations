@@ -111,6 +111,28 @@ async fn finish(router: &Router, cookie: &str) -> (StatusCode, Value) {
     .await
 }
 
+/// `spec(size)` with unlisted copies (`(lot, copies)`) and a lot filter.
+fn mixed_spec(size: u32, unlisted: &[(&str, u32)], lots: &[&str]) -> Value {
+    let mut spec = spec(size);
+    spec["unlisted"] = unlisted
+        .iter()
+        .map(|(lot, copies)| json!({ "lot": lot, "copies": copies }))
+        .collect();
+    spec["purchase_lots"] = json!(lots);
+    spec
+}
+
+/// Gives `L13` a cost, so it is a purchase lot the data knows without stock.
+async fn know_l13(app: &TestApp) {
+    app.state
+        .db
+        .write(|conn| {
+            check_stock_core::inventory_db::set_lot_cost_conn(conn, "L13", 20.0, "2025-01-01")
+        })
+        .await
+        .unwrap();
+}
+
 fn backups(app: &TestApp) -> usize {
     std::fs::read_dir(app.dir.path())
         .unwrap()
@@ -408,7 +430,8 @@ async fn prices_are_corrected_with_a_check_and_hidden_from_builders() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(cards.as_array().unwrap().len(), 2);
+    assert_eq!(cards["cards"].as_array().unwrap().len(), 2);
+    assert_eq!(cards["unlisted"], json!([]));
 }
 
 #[tokio::test]
@@ -709,4 +732,297 @@ async fn the_powertools_csv_equals_cores_csv_for_the_fixture() {
         .collect();
     assert!(lines.len() >= 5, "{made}");
     assert_eq!(csv.as_str().unwrap(), powertools_csv(&lines));
+}
+
+#[tokio::test]
+async fn unlisted_copies_fill_the_lot_and_only_stock_copies_are_picked() {
+    let app = stocked().await;
+    know_l13(&app).await;
+    let (router, cookie) = user(&app, "seller", &ALL).await;
+    let (_, options) = call(
+        &router,
+        &cookie,
+        Method::GET,
+        "/api/bulk-lots/options",
+        None,
+    )
+    .await;
+    assert_eq!(options["purchase_lots"], json!(["L3", "L13"]));
+    assert_eq!(options["default_spec"]["unlisted"], json!([]));
+
+    let spec = mixed_spec(5, &[("L13", 3)], &[]);
+    let (status, preview) = call(
+        &router,
+        &cookie,
+        Method::POST,
+        "/api/bulk-lots/preview",
+        Some(json!({ "spec": spec })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(
+        (preview["size"].clone(), preview["unlisted"].clone()),
+        (json!(2), json!(3))
+    );
+    assert_eq!(
+        preview["summary"]["copies"], 2,
+        "the stock fills only the rest"
+    );
+    assert_eq!(preview["default_name"], "5 Commons");
+
+    let (status, made) = call(
+        &router,
+        &cookie,
+        Method::POST,
+        "/api/bulk-lots/draft",
+        Some(json!({ "spec": spec })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    assert_eq!(piles(&made).len(), 2);
+    assert_eq!(made["spec"]["unlisted"][0]["lot"], "L13");
+    pick_all(&router, &cookie, &made).await;
+    let (status, done) = call(
+        &router,
+        &cookie,
+        Method::POST,
+        "/api/bulk-lots/finish",
+        Some(json!({ "name": "5 Commons", "price": 5.0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(
+        (done["copies"].clone(), done["unlisted_copies"].clone()),
+        (json!(2), json!(3))
+    );
+    assert_eq!(done["csv_available"], true);
+    let id = done["id"].as_i64().unwrap();
+
+    let (_, history) = call(&router, &cookie, Method::GET, "/api/bulk-lots", None).await;
+    assert_eq!(history[0]["copies"], 2);
+    assert_eq!(history[0]["unlisted_copies"], 3);
+    assert_eq!(
+        history[0]["pending_copies"], 2,
+        "unlisted copies never wait for an import"
+    );
+    let (_, contents) = call(
+        &router,
+        &cookie,
+        Method::GET,
+        &format!("/api/bulk-lots/{id}/cards"),
+        None,
+    )
+    .await;
+    assert_eq!(contents["cards"].as_array().unwrap().len(), 2);
+    assert_eq!(contents["unlisted"], json!([{ "lot": "L13", "copies": 3 }]));
+    let (_, _, csv) = send(
+        &router,
+        request(
+            Method::GET,
+            &format!("/api/bulk-lots/{id}/csv"),
+            None,
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(
+        csv.as_str().unwrap().lines().count(),
+        3,
+        "header + 2 stock lines"
+    );
+    let actions = app.audit_actions().await;
+    assert_eq!(actions[0].0, "bulk_lot.finished");
+    assert_eq!(
+        actions[0].2["unlisted"],
+        json!([{ "lot": "L13", "copies": 3 }])
+    );
+
+    // The lot price is split over all 5 copies: 3 of them credit L13.
+    let breakdown = app
+        .state
+        .db
+        .read(|conn| {
+            check_stock_core::inventory_db::get_db_stats_conn(conn, DEFAULT_CATEGORY, "2026-12-09")
+        })
+        .await
+        .unwrap()
+        .lot_breakdown;
+    let l13 = breakdown.iter().find(|l| l.lot == "L13").unwrap();
+    let l3 = breakdown.iter().find(|l| l.lot == "L3").unwrap();
+    assert_eq!((l13.bulk_copies, l3.bulk_copies), (3, 2));
+    assert!(
+        (l13.bulk_revenue - 3.0).abs() < 1e-9,
+        "{}",
+        l13.bulk_revenue
+    );
+    assert!((l3.bulk_revenue - 2.0).abs() < 1e-9, "{}", l3.bulk_revenue);
+}
+
+#[tokio::test]
+async fn a_lot_of_unlisted_copies_alone_needs_no_picking_and_no_csv() {
+    let app = stocked().await;
+    know_l13(&app).await;
+    let (router, cookie) = user(&app, "seller", &ALL).await;
+    let (status, made) = call(
+        &router,
+        &cookie,
+        Method::POST,
+        "/api/bulk-lots/draft",
+        Some(json!({ "spec": mixed_spec(100, &[("L13", 100)], &[]) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    assert!(piles(&made).is_empty());
+    let (status, done) = call(
+        &router,
+        &cookie,
+        Method::POST,
+        "/api/bulk-lots/finish",
+        Some(json!({ "name": "100 Tokens", "price": 4.0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(
+        (done["copies"].clone(), done["unlisted_copies"].clone()),
+        (json!(0), json!(100))
+    );
+    assert_eq!(done["csv_available"], false);
+    let id = done["id"].as_i64().unwrap();
+
+    let (_, history) = call(&router, &cookie, Method::GET, "/api/bulk-lots", None).await;
+    assert_eq!(history[0]["status"], "done");
+    assert_eq!(history[0]["csv_available"], false);
+    let (status, _) = call(
+        &router,
+        &cookie,
+        Method::GET,
+        &format!("/api/bulk-lots/{id}/csv"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Undo needs no typed number: no copy ever left the stock.
+    let (status, body) = call(
+        &router,
+        &cookie,
+        Method::POST,
+        &format!("/api/bulk-lots/{id}/undo"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, history) = call(&router, &cookie, Method::GET, "/api/bulk-lots", None).await;
+    assert_eq!(history, json!([]));
+}
+
+#[tokio::test]
+async fn unlisted_copies_need_a_known_purchase_lot_and_fit_the_lot() {
+    let app = stocked().await;
+    know_l13(&app).await;
+    let (router, cookie) = user(&app, "seller", &ALL).await;
+    let refused = [
+        (mixed_spec(5, &[("L99", 3)], &[]), "unknown_lot"),
+        (mixed_spec(5, &[("13", 3)], &[]), "invalid_spec"),
+        (mixed_spec(5, &[("L0", 3)], &[]), "invalid_spec"),
+        (mixed_spec(5, &[("L13", 0)], &[]), "invalid_spec"),
+        (mixed_spec(5, &[("L13", 6)], &[]), "invalid_spec"),
+        (
+            mixed_spec(5, &[("L13", 2), ("L13", 1)], &[]),
+            "invalid_spec",
+        ),
+        (mixed_spec(5, &[], &["L3; DROP"]), "invalid_spec"),
+        (
+            {
+                let mut s = mixed_spec(5, &[("L13", 4)], &[]);
+                s["hits"] = json!(2);
+                s
+            },
+            "invalid_spec",
+        ),
+    ];
+    for (spec, code) in refused {
+        for path in ["/api/bulk-lots/preview", "/api/bulk-lots/draft"] {
+            let (status, body) = call(
+                &router,
+                &cookie,
+                Method::POST,
+                path,
+                Some(json!({ "spec": spec })),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{path} {spec}: {body}"
+            );
+            assert_eq!(body["error"]["code"], code, "{path} {spec}");
+        }
+    }
+    let many: Vec<(String, u32)> = (1..=21).map(|n| (format!("L{n}"), 1)).collect();
+    let many: Vec<(&str, u32)> = many.iter().map(|(l, n)| (l.as_str(), *n)).collect();
+    let (status, _) = call(
+        &router,
+        &cookie,
+        Method::POST,
+        "/api/bulk-lots/preview",
+        Some(json!({ "spec": mixed_spec(50, &many, &[]) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn the_lot_filter_takes_stock_from_the_chosen_purchase_lots_only() {
+    let app = stocked().await;
+    know_l13(&app).await;
+    let (router, cookie) = user(&app, "seller", &ALL).await;
+    let (_, from_l3) = call(
+        &router,
+        &cookie,
+        Method::POST,
+        "/api/bulk-lots/preview",
+        Some(json!({ "spec": mixed_spec(4, &[], &["L3"]) })),
+    )
+    .await;
+    assert_eq!(from_l3["summary"]["copies"], 4);
+    let (_, from_l13) = call(
+        &router,
+        &cookie,
+        Method::POST,
+        "/api/bulk-lots/preview",
+        Some(json!({ "spec": mixed_spec(4, &[], &["L13"]) })),
+    )
+    .await;
+    assert_eq!(from_l13["summary"]["copies"], 0);
+    assert_eq!(from_l13["funnel"]["bottleneck"], "From purchase lot L13");
+    let (status, body) = call(
+        &router,
+        &cookie,
+        Method::POST,
+        "/api/bulk-lots/draft",
+        Some(json!({ "spec": mixed_spec(4, &[], &["L13"]) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["error"]["code"], "no_cards");
+}
+
+#[tokio::test]
+async fn a_lot_with_unpicked_stock_lines_is_refused_even_with_unlisted_copies() {
+    let app = stocked().await;
+    know_l13(&app).await;
+    let (router, cookie) = user(&app, "seller", &ALL).await;
+    let (status, _) = call(
+        &router,
+        &cookie,
+        Method::POST,
+        "/api/bulk-lots/draft",
+        Some(json!({ "spec": mixed_spec(4, &[("L13", 2)], &[]) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = finish(&router, &cookie).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "nothing_picked");
 }

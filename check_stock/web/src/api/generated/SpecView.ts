@@ -3,15 +3,25 @@ import type { CardTypeKey } from "./CardTypeKey";
 import type { FoilKey } from "./FoilKey";
 import type { OrderKey } from "./OrderKey";
 import type { RarityKey } from "./RarityKey";
+import type { UnlistedLine } from "./UnlistedLine";
 
 /**
  * What a lot is made of (the desktop's `LotSpec`).
  */
 export type SpecView = { 
 /**
- * Copies in the lot (1–1,000).
+ * Copies in the lot (1–1,000), unlisted ones included.
  */
-size: number, rarities: Array<RarityKey>, card_type: CardTypeKey, exclude_basic_lands: boolean, foil: FoilKey, 
+size: number, 
+/**
+ * Copies that were never in the inventory, per purchase lot; the stock
+ * fills only the rest. (Missing in drafts saved before 2026-12-09.)
+ */
+unlisted: Array<UnlistedLine>, 
+/**
+ * Only stock from these purchase lots; empty = any.
+ */
+purchase_lots: Array<string>, rarities: Array<RarityKey>, card_type: CardTypeKey, exclude_basic_lands: boolean, foil: FoilKey, 
 /**
  * Short codes (NM, EX, GD, LP, PL, PO) not allowed.
  */

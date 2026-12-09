@@ -808,6 +808,7 @@ async fn discarded_and_reserved_copies_never_come_back() {
                 "Lot",
                 1.0,
                 &[(cards[1].clone(), 1)],
+                &[],
                 DEFAULT_CATEGORY,
                 "2026-11-16",
             )?;

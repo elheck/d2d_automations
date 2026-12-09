@@ -53,7 +53,50 @@ fn every_rule_is_checked() {
         ),
         (
             |v| v.hits = v.size + 1,
-            "More guaranteed hits than cards in the lot",
+            "More guaranteed hits than cards from the stock",
+        ),
+        (
+            |v| {
+                v.unlisted = vec![unlisted("L13", v.size - 1)];
+                v.hits = 2;
+            },
+            "More guaranteed hits than cards from the stock",
+        ),
+        (
+            |v| v.unlisted = vec![unlisted("L13", v.size + 1)],
+            "More unlisted cards than cards in the lot",
+        ),
+        (
+            |v| v.unlisted = vec![unlisted("L13", u32::MAX), unlisted("L14", u32::MAX)],
+            "More unlisted cards than cards in the lot",
+        ),
+        (
+            |v| v.unlisted = vec![unlisted("L13", 0)],
+            "Every purchase lot of unlisted cards needs at least one card",
+        ),
+        (
+            |v| v.unlisted = vec![unlisted("13", 1)],
+            "Unlisted cards need a purchase lot like L13",
+        ),
+        (
+            |v| v.unlisted = vec![unlisted("L0", 1)],
+            "Unlisted cards need a purchase lot like L13",
+        ),
+        (
+            |v| v.unlisted = vec![unlisted("L13", 1), unlisted("L13", 1)],
+            "A purchase lot is named twice among the unlisted cards",
+        ),
+        (
+            |v| v.unlisted = (1..=21).map(|n| unlisted(&format!("L{n}"), 1)).collect(),
+            "At most 20 purchase lots of unlisted cards",
+        ),
+        (
+            |v| v.purchase_lots = vec!["L1x".into()],
+            "Too many or invalid purchase lots in the filter",
+        ),
+        (
+            |v| v.purchase_lots = (1..=51).map(|n| format!("L{n}")).collect(),
+            "Too many or invalid purchase lots in the filter",
         ),
         (
             |v| v.hit_min_price = f64::INFINITY,
@@ -72,6 +115,26 @@ fn every_rule_is_checked() {
     ok.card_type = CardTypeKey::NonBasicLand;
     ok.foil = FoilKey::Any;
     ok.seed = 7;
+    ok.unlisted = vec![unlisted("L13", 50), unlisted("L9", 20)];
+    ok.purchase_lots = vec!["L13".into()];
     let spec = ok.to_spec().unwrap();
+    assert_eq!((spec.unlisted_copies(), spec.stock_size()), (70, 30));
     assert_eq!(SpecView::from(&spec), ok);
+}
+
+fn unlisted(lot: &str, copies: u32) -> UnlistedLine {
+    UnlistedLine {
+        lot: lot.to_string(),
+        copies,
+    }
+}
+
+#[test]
+fn drafts_saved_before_unlisted_cards_still_load() {
+    let mut old = serde_json::to_value(view()).unwrap();
+    let map = old.as_object_mut().unwrap();
+    map.remove("unlisted");
+    map.remove("purchase_lots");
+    let back: SpecView = serde_json::from_value(old).unwrap();
+    assert_eq!(back, view());
 }

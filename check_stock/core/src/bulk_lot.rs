@@ -15,11 +15,15 @@
 //! Both respect the per-name limit ("no repeats" = one copy per card name,
 //! across printings) and never take more copies than a row has left after
 //! the copies already promised to other lots.
+//!
+//! A lot may also hold copies that were never in the inventory
+//! ([`LotSpec::unlisted`]): those are only counted, and the builder fills the
+//! rest of the lot ([`LotSpec::stock_size`]) from the stock.
 
 use crate::bin_consolidation::{bin_distance, split_location};
 use crate::card_matching::MatchedCard;
 use crate::formatters::format_update_stock_csv;
-use crate::inventory_db::{card_variant_key, purchase_lot_of, PendingRemoval};
+use crate::inventory_db::{card_variant_key, purchase_lot_of, PendingRemoval, UnlistedCopies};
 use crate::models::{canonical_condition, Card};
 use chrono::NaiveDate;
 use std::cmp::{Ordering, Reverse};
@@ -199,8 +203,13 @@ pub const CONDITIONS: [&str; 6] = ["NM", "EX", "GD", "LP", "PL", "PO"];
 /// What the user asked for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LotSpec {
-    /// Copies in the lot.
+    /// Copies in the lot, unlisted ones included.
     pub size: usize,
+    /// Copies that were never in the inventory, per purchase lot; the stock
+    /// fills only the rest.
+    pub unlisted: Vec<UnlistedCopies>,
+    /// Only stock from these purchase lots (`L13`); empty = any.
+    pub purchase_lots: BTreeSet<String>,
     pub rarities: BTreeSet<Rarity>,
     pub card_type: CardType,
     /// Leave out basic lands (recognised by name, or by type line when known).
@@ -229,6 +238,8 @@ impl Default for LotSpec {
     fn default() -> Self {
         Self {
             size: DEFAULT_LOT_SIZE,
+            unlisted: Vec::new(),
+            purchase_lots: BTreeSet::new(),
             rarities: BTreeSet::from([Rarity::Common]),
             card_type: CardType::Any,
             exclude_basic_lands: true,
@@ -243,6 +254,21 @@ impl Default for LotSpec {
             order: LotOrder::Nearby,
             seed: 1,
         }
+    }
+}
+
+impl LotSpec {
+    /// Copies that were never in the inventory.
+    pub fn unlisted_copies(&self) -> usize {
+        self.unlisted
+            .iter()
+            .map(|u| usize::try_from(u.copies).unwrap_or(0))
+            .fold(0, usize::saturating_add)
+    }
+
+    /// Copies the stock has to fill: the lot minus its unlisted copies.
+    pub fn stock_size(&self) -> usize {
+        self.size.saturating_sub(self.unlisted_copies())
     }
 }
 
@@ -486,9 +512,14 @@ fn passes_age(c: &Candidate, spec: &LotSpec) -> bool {
     spec.min_age_days <= 0 || c.age_days.is_some_and(|a| a >= spec.min_age_days)
 }
 
+fn passes_lot(c: &Candidate, spec: &LotSpec) -> bool {
+    spec.purchase_lots.is_empty() || spec.purchase_lots.contains(&c.purchase_lot)
+}
+
 /// Every filter except price.
 fn base_match(c: &Candidate, spec: &LotSpec) -> bool {
     c.available > 0
+        && passes_lot(c, spec)
         && passes_rarity(c, spec)
         && passes_type(c, spec)
         && passes_finish(c, spec)
@@ -520,6 +551,7 @@ pub fn type_lookups_needed(candidates: &[Candidate], spec: &LotSpec) -> Vec<usiz
                 && c.available > 0
                 && !c.set_code.trim().is_empty()
                 && !c.cn.trim().is_empty()
+                && passes_lot(c, spec)
                 && passes_rarity(c, spec)
                 && !(spec.exclude_basic_lands && is_basic_land_name(&c.name))
                 && passes_finish(c, spec)
@@ -556,8 +588,16 @@ pub struct Funnel {
     pub hit_pool: i64,
 }
 
+/// Number of a purchase lot id (`L13` → 13) for sorting; others last.
+fn lot_number(lot: &str) -> u64 {
+    lot.get(1..)
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(u64::MAX)
+}
+
 impl Funnel {
-    /// The first filter that leaves fewer than `size` copies.
+    /// The first filter that leaves fewer than `size` copies (pass
+    /// [`LotSpec::stock_size`]).
     pub fn bottleneck(&self, size: usize) -> Option<&FunnelStep> {
         self.steps.iter().find(|s| s.copies < size as i64)
     }
@@ -577,7 +617,27 @@ pub fn funnel(candidates: &[Candidate], spec: &LotSpec) -> Funnel {
         })
     };
 
-    let rarity: Vec<&Candidate> = in_stock
+    let in_lots: Vec<&Candidate> = in_stock
+        .into_iter()
+        .filter(|c| passes_lot(c, spec))
+        .collect();
+    if !spec.purchase_lots.is_empty() {
+        let mut lots: Vec<&String> = spec.purchase_lots.iter().collect();
+        lots.sort_by_key(|l| (lot_number(l), *l));
+        push(
+            format!(
+                "From purchase lot{} {}",
+                if lots.len() == 1 { "" } else { "s" },
+                lots.iter()
+                    .map(|l| l.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            &in_lots,
+        );
+    }
+
+    let rarity: Vec<&Candidate> = in_lots
         .into_iter()
         .filter(|c| passes_rarity(c, spec))
         .collect();
@@ -707,7 +767,10 @@ pub fn top_up(
         }
     }
 
-    let size = spec.size as i64;
+    let size = spec.stock_size() as i64;
+    if size == 0 {
+        return Vec::new();
+    }
     let limit = spec.max_copies_per_name.max(1);
     let mut added = Vec::new();
     let mut take = |pool: Vec<usize>, wanted: i64, hit: bool, added: &mut Vec<LotPick>| {
@@ -988,11 +1051,7 @@ pub fn summarize<'a>(
             s.oldest_days = Some(s.oldest_days.map_or(age, |o| o.max(age)));
             s.newest_days = Some(s.newest_days.map_or(age, |n| n.min(age)));
         }
-        let number = c
-            .purchase_lot
-            .get(1..)
-            .and_then(|n| n.parse().ok())
-            .unwrap_or(u64::MAX);
+        let number = lot_number(&c.purchase_lot);
         *lots.entry((number, c.purchase_lot.clone())).or_insert(0) += p.copies;
     }
     s.distinct_names = names.len();

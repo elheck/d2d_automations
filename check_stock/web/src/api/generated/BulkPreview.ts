@@ -7,9 +7,13 @@ import type { SourceInfo } from "./SourceInfo";
 
 export type BulkPreview = { source: SourceInfo, 
 /**
- * The lot size this preview was made for.
+ * Copies the stock has to fill (the lot size minus `unlisted`).
  */
-size: number, funnel: FunnelView, lines: Array<LotLine>, summary: LotSummaryView, default_name: string, 
+size: number, 
+/**
+ * Copies that were never in the inventory.
+ */
+unlisted: number, funnel: FunnelView, lines: Array<LotLine>, summary: LotSummaryView, default_name: string, 
 /**
  * Printings whose card type still has to be looked up for this spec.
  */

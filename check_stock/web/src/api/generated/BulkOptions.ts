@@ -8,4 +8,9 @@ export type BulkOptions = { source: SourceInfo | null, default_spec: SpecView, p
 /**
  * Languages of the stock, most copies first.
  */
-languages: Array<LanguageCount>, max_lot_price: number, max_name_chars: number, };
+languages: Array<LanguageCount>, 
+/**
+ * Purchase lots the data knows (for unlisted cards and the lot filter),
+ * in lot-number order.
+ */
+purchase_lots: Array<string>, max_unlisted_lines: number, max_lot_price: number, max_name_chars: number, };

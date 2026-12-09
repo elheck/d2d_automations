@@ -386,6 +386,112 @@ fn a_short_pool_gives_a_smaller_lot() {
     assert_eq!(copies(&build_lot(&cands, &spec(100))), 2);
 }
 
+fn unlisted(lots: &[(&str, i64)]) -> Vec<UnlistedCopies> {
+    lots.iter()
+        .map(|(lot, copies)| UnlistedCopies {
+            purchase_lot: lot.to_string(),
+            copies: *copies,
+        })
+        .collect()
+}
+
+#[test]
+fn unlisted_copies_leave_only_the_rest_to_the_stock() {
+    let cands: Vec<Candidate> = (0..10)
+        .map(|i| cand(i, &format!("Card {i}"), 0.05, Some(100)))
+        .collect();
+    let s = LotSpec {
+        unlisted: unlisted(&[("L13", 5), ("L9", 2)]),
+        ..spec(10)
+    };
+    assert_eq!((s.unlisted_copies(), s.stock_size()), (7, 3));
+    assert_eq!(copies(&build_lot(&cands, &s)), 3);
+
+    let all_unlisted = LotSpec {
+        unlisted: unlisted(&[("L13", 10)]),
+        ..spec(10)
+    };
+    assert_eq!(all_unlisted.stock_size(), 0);
+    assert!(build_lot(&cands, &all_unlisted).is_empty());
+    assert!(build_lot(
+        &cands,
+        &LotSpec {
+            order: LotOrder::Nearby,
+            ..all_unlisted
+        }
+    )
+    .is_empty());
+}
+
+#[test]
+fn more_unlisted_copies_than_the_lot_leave_nothing_to_the_stock() {
+    let s = LotSpec {
+        unlisted: unlisted(&[("L13", 8), ("L14", i64::MAX)]),
+        ..spec(10)
+    };
+    assert_eq!(s.stock_size(), 0);
+    let negative = LotSpec {
+        unlisted: unlisted(&[("L13", -5)]),
+        ..spec(10)
+    };
+    assert_eq!(negative.stock_size(), 10, "negative counts are ignored");
+}
+
+#[test]
+fn hits_are_capped_by_the_copies_from_stock() {
+    let cands = vec![
+        cand(0, "Hit A", 2.0, Some(100)),
+        cand(1, "Hit B", 3.0, Some(100)),
+        cand(2, "Filler", 0.05, Some(100)),
+    ];
+    let s = LotSpec {
+        hits: 2,
+        hit_min_price: 1.0,
+        unlisted: unlisted(&[("L13", 9)]),
+        ..spec(10)
+    };
+    let picks = build_lot(&cands, &s);
+    assert_eq!(copies(&picks), 1);
+    assert!(picks[0].hit);
+}
+
+#[test]
+fn a_purchase_lot_filter_takes_stock_from_those_lots_only() {
+    let mut cands: Vec<Candidate> = (0..6)
+        .map(|i| cand(i, &format!("Card {i}"), 0.05, Some(100)))
+        .collect();
+    for c in cands.iter_mut().take(2) {
+        c.purchase_lot = "L13".to_string();
+    }
+    cands[2].purchase_lot = "L9".to_string();
+    let s = LotSpec {
+        purchase_lots: BTreeSet::from(["L13".to_string(), "L9".to_string()]),
+        ..spec(5)
+    };
+    let picks = build_lot(&cands, &s);
+    let mut picked: Vec<usize> = picks.iter().map(|p| cands[p.candidate].source).collect();
+    picked.sort();
+    assert_eq!(picked, [0, 1, 2]);
+
+    let f = funnel(&cands, &s);
+    assert_eq!(f.steps[1].label, "From purchase lots L9, L13");
+    assert_eq!(f.steps[1].copies, 3);
+    assert_eq!(
+        f.bottleneck(s.stock_size()).unwrap().label,
+        f.steps[1].label
+    );
+    assert_eq!(f.steps.len(), funnel(&cands, &spec(5)).steps.len() + 1);
+
+    // The type lookup is limited to those lots, too.
+    let typed = LotSpec {
+        card_type: CardType::Creature,
+        ..s
+    };
+    let mut needed: Vec<usize> = type_lookups_needed(&cands, &typed);
+    needed.sort();
+    assert_eq!(needed, [0, 1, 2]);
+}
+
 #[test]
 fn equally_good_cards_are_drawn_at_random_not_by_name() {
     // Regression: identical age and price fell back to name order, so lots

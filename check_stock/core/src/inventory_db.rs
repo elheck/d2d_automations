@@ -27,10 +27,11 @@ use std::path::{Path, PathBuf};
 mod bulk_lots;
 use bulk_lots::RemovalPlan;
 pub use bulk_lots::{
-    bulk_lot_cards_conn, delete_bulk_lot_in_tx, list_bulk_lots_conn, listing_dates_conn,
-    mark_bulk_lot_removed_conn, pending_removals_conn, per_card_share, record_bulk_lot_in_tx,
-    set_bulk_lot_price_conn, BulkLotCard, BulkLotSummary, BulkLotTotals, PendingRemoval,
-    MAX_LOT_COPIES, MAX_LOT_NAME_CHARS, MAX_LOT_PRICE_EUR,
+    bulk_lot_cards_conn, bulk_lot_unlisted_conn, delete_bulk_lot_in_tx, list_bulk_lots_conn,
+    listing_dates_conn, mark_bulk_lot_removed_conn, pending_removals_conn, per_card_share,
+    record_bulk_lot_in_tx, set_bulk_lot_price_conn, BulkLotCard, BulkLotSummary, BulkLotTotals,
+    PendingRemoval, UnlistedCopies, MAX_LOT_COPIES, MAX_LOT_NAME_CHARS, MAX_LOT_PRICE_EUR,
+    MAX_UNLISTED_LINES,
 };
 
 /// Article key of an inventory CSV row's variant, exactly as the sync keys it
@@ -1737,6 +1738,21 @@ pub fn lot_known_conn(conn: &Connection, lot: &str) -> DbResult<bool> {
         [lot],
         |r| r.get(0),
     )
+}
+
+/// Every purchase lot the data knows (see [`lot_known_conn`]) except `L0`,
+/// in lot-number order.
+pub fn known_lots_conn(conn: &Connection) -> DbResult<Vec<String>> {
+    let mut lots: Vec<String> = conn
+        .prepare(
+            "SELECT lot FROM lot_stock WHERE lot != '' AND lot != 'L0'
+             UNION SELECT lot FROM lot_costs WHERE lot != '' AND lot != 'L0'",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<DbResult<_>>()?;
+    lots.retain(|l| is_lot_id(l));
+    lots.sort_by_key(|l| (l[1..].parse::<u64>().unwrap_or(u64::MAX), l.clone()));
+    Ok(lots)
 }
 
 /// Whether `lot` has the form of a purchase lot id (`L12`).

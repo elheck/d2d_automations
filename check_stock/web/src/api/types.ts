@@ -141,6 +141,7 @@ export type { UpdateCsvRequest } from "./generated/UpdateCsvRequest";
 export type { LotCostRequest } from "./generated/LotCostRequest";
 export type { LotCostView } from "./generated/LotCostView";
 export type { BulkLotCardView } from "./generated/BulkLotCardView";
+export type { BulkLotContents } from "./generated/BulkLotContents";
 export type { BulkLotView } from "./generated/BulkLotView";
 export type { BulkOptions } from "./generated/BulkOptions";
 export type { BulkPreview } from "./generated/BulkPreview";
@@ -167,6 +168,7 @@ export type { ReplaceResult } from "./generated/ReplaceResult";
 export type { SpecRequest } from "./generated/SpecRequest";
 export type { SpecView } from "./generated/SpecView";
 export type { UndoRequest } from "./generated/UndoRequest";
+export type { UnlistedLine } from "./generated/UnlistedLine";
 // Repricing (4d)
 export type { Ruleset } from "./generated/Ruleset";
 export type { Rule } from "./generated/Rule";

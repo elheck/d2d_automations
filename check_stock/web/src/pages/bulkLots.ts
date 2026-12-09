@@ -1,6 +1,6 @@
 // Rules and texts of the Bulk Lots page (tested without rendering).
 
-import type { CardTypeKey, FoilKey, LotLine, LotStatus, OrderKey, RarityKey } from "../api/types";
+import type { CardTypeKey, FoilKey, LotLine, LotStatus, OrderKey, RarityKey, UnlistedLine } from "../api/types";
 
 export const RARITIES: { key: RarityKey; label: string }[] = [
   { key: "common", label: "Common" },
@@ -67,4 +67,26 @@ export function takenLines(lines: LotLine[]): LotLine[] {
 export function daysText(days: number | null): string {
   if (days === null) return "—";
   return `${days} ${days === 1 ? "day" : "days"}`;
+}
+
+/** Copies that were never in the inventory (invalid counts count as 0). */
+export function unlistedTotal(lines: UnlistedLine[]): number {
+  return lines.reduce((n, l) => n + (Number.isFinite(l.copies) && l.copies > 0 ? l.copies : 0), 0);
+}
+
+/** "L13 ×70, L9 ×20". */
+export function unlistedText(lines: UnlistedLine[]): string {
+  return lines.map((l) => `${l.lot} ×${l.copies}`).join(", ");
+}
+
+/**
+ * A new unlisted line: the first known purchase lot not used yet, with the
+ * copies the stock would still fill (at least 1); `null` when every lot is
+ * used.
+ */
+export function newUnlistedLine(lots: string[], lines: UnlistedLine[], size: number): UnlistedLine | null {
+  const lot = lots.find((l) => !lines.some((u) => u.lot === l));
+  if (lot === undefined) return null;
+  const rest = (Number.isFinite(size) ? size : 0) - unlistedTotal(lines);
+  return { lot, copies: Math.max(1, rest) };
 }

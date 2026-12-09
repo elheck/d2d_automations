@@ -5,7 +5,15 @@ export type BulkLotView = { id: number, name: string,
 /**
  * `YYYY-MM-DD`.
  */
-created_at: string, copies: number, pending_copies: number, status: LotStatus, 
+created_at: string, 
+/**
+ * Copies from the stock.
+ */
+copies: number, 
+/**
+ * Copies that were never in the inventory.
+ */
+unlisted_copies: number, pending_copies: number, status: LotStatus, 
 /**
  * What it sold for and the copies' listed value (only with the finish
  * or manage permission).
