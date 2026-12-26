@@ -745,7 +745,9 @@ pub fn build_lot(candidates: &[Candidate], spec: &LotSpec) -> Vec<LotPick> {
 
 /// New picks that bring `existing` back up to the spec (missing hits first,
 /// then filler), never using a candidate in `excluded` — the rows the user
-/// could not find or did not want. Returns only the additions.
+/// could not find or did not want. Returns only the additions, one per
+/// candidate; one that is already in `existing` gives more copies only when
+/// no other card fits.
 pub fn top_up(
     candidates: &[Candidate],
     spec: &LotSpec,
@@ -772,8 +774,11 @@ pub fn top_up(
         return Vec::new();
     }
     let limit = spec.max_copies_per_name.max(1);
+    let in_lot: HashSet<usize> = existing.iter().map(|p| p.candidate).collect();
     let mut added = Vec::new();
-    let mut take = |pool: Vec<usize>, wanted: i64, hit: bool, added: &mut Vec<LotPick>| {
+    let mut take = |mut pool: Vec<usize>, wanted: i64, hit: bool, added: &mut Vec<LotPick>| {
+        // Stable: the pool's order stays within both halves.
+        pool.sort_by_key(|i| in_lot.contains(i));
         let mut left = wanted;
         for i in pool {
             if left <= 0 {
@@ -788,11 +793,15 @@ pub fn top_up(
             }
             *used.entry(i).or_insert(0) += n;
             *per_name.entry(c.name_key.as_str()).or_insert(0) += n;
-            added.push(LotPick {
-                candidate: i,
-                copies: n,
-                hit,
-            });
+            match added.iter_mut().find(|p| p.candidate == i) {
+                // Chosen as a hit already: the filler copies join it.
+                Some(pick) => pick.copies += n,
+                None => added.push(LotPick {
+                    candidate: i,
+                    copies: n,
+                    hit,
+                }),
+            }
             left -= n;
         }
         wanted - left

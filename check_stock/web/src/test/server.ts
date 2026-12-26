@@ -16,7 +16,8 @@ export interface Reply {
   body?: unknown;
 }
 
-export type Route = Reply | ((call: Call) => Reply);
+/** A fixed answer, or a function (a promise holds the answer back). */
+export type Route = Reply | ((call: Call) => Reply | Promise<Reply>);
 
 export function fakeServer(routes: Record<string, Route>) {
   const calls: Call[] = [];
@@ -30,7 +31,7 @@ export function fakeServer(routes: Record<string, Route>) {
     const route = routes[`${method} ${url}`] ?? routes[`${method} ${url.split("?")[0]}`];
     const reply: Reply = route
       ? typeof route === "function"
-        ? route(call)
+        ? await route(call)
         : route
       : { status: 404, body: { error: { code: "not_found", message: "Not found" } } };
     const status = reply.status ?? 200;

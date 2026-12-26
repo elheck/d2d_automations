@@ -526,7 +526,8 @@ impl BulkService {
 
 // ── Drafts ─────────────────────────────────────────────────────────────────
 
-/// One chosen pile of a draft.
+/// One chosen pile of a draft; a draft has one line per pile
+/// ([`merge_piles`]), because the page and the requests name a line by it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DraftPick {
     pub pile: String,
@@ -544,6 +545,27 @@ pub struct Draft {
     pub updated_at: String,
 }
 
+/// Joins lines of the same pile; a joined line is picked only when all its
+/// copies are, so copies that came in later are asked for.
+fn merge_piles(picks: Vec<DraftPick>) -> Vec<DraftPick> {
+    let mut merged: Vec<DraftPick> = Vec::with_capacity(picks.len());
+    let mut lines: HashMap<String, usize> = HashMap::new();
+    for pick in picks {
+        if let Some(&i) = lines.get(&pick.pile) {
+            let line = &mut merged[i];
+            line.copies += pick.copies;
+            line.hit |= pick.hit;
+            line.picked &= pick.picked;
+        } else {
+            lines.insert(pick.pile.clone(), merged.len());
+            merged.push(pick);
+        }
+    }
+    merged
+}
+
+/// The user's draft; one that an earlier version saved with a pile twice is
+/// repaired.
 pub fn load_draft(conn: &Connection, user_id: i64) -> rusqlite::Result<Option<Draft>> {
     let row: Option<(String, String, String, String)> = conn
         .query_row(
@@ -555,7 +577,7 @@ pub fn load_draft(conn: &Connection, user_id: i64) -> rusqlite::Result<Option<Dr
     Ok(row.and_then(|(spec, picks, excluded, updated_at)| {
         Some(Draft {
             spec: serde_json::from_str(&spec).ok()?,
-            picks: serde_json::from_str(&picks).ok()?,
+            picks: merge_piles(serde_json::from_str(&picks).ok()?),
             excluded: serde_json::from_str(&excluded).ok()?,
             updated_at,
         })
@@ -609,8 +631,10 @@ pub fn candidate_index(source: &Source, candidates: &[Candidate]) -> HashMap<Str
 }
 
 /// Swaps `pile` out of `draft`: the copies that leave are replaced by the
-/// next matching cards (core's `top_up`), never from swapped-out piles.
-/// Returns how many copies came in.
+/// next matching cards (core's `top_up`), never from swapped-out piles. A
+/// pile already in the draft gives more copies only when nothing else fits;
+/// its line then grows and is no longer picked. Returns how many copies came
+/// in.
 pub fn replace(
     draft: &mut Draft,
     pile: &str,
@@ -644,9 +668,8 @@ pub fn replace(
     let copies = added.iter().map(|p| p.copies).sum();
     draft.picks.extend(draft_picks(source, candidates, &added));
     // Keep picking order over the whole list.
-    let mut all: Vec<(DraftPick, Option<usize>)> = draft
-        .picks
-        .drain(..)
+    let mut all: Vec<(DraftPick, Option<usize>)> = merge_piles(std::mem::take(&mut draft.picks))
+        .into_iter()
         .map(|p| {
             let c = index.get(&p.pile).copied();
             (p, c)

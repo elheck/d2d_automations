@@ -74,7 +74,9 @@ time of the data they use.
      fills only the rest of the lot. A filter takes the stock from chosen
      purchase lots only.
   2. **Pick:** a picture list in shelf order. "Replace" swaps a card you
-     can't find for the next match.
+     can't find for the next match. Every pile is listed once; more copies
+     of a pile already in the lot come in only when nothing else matches,
+     and that card then asks to be picked again.
   3. **Finish:** checks again that no other lot or discard took the copies,
      takes a backup, records the lot and keeps its TCG Powertools CSV
      (negative quantities) to download again.

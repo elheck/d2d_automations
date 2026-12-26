@@ -138,3 +138,32 @@ fn drafts_saved_before_unlisted_cards_still_load() {
     let back: SpecView = serde_json::from_value(old).unwrap();
     assert_eq!(back, view());
 }
+
+fn pick(pile: &str, copies: i64, hit: bool, picked: bool) -> DraftPick {
+    DraftPick {
+        pile: pile.to_string(),
+        copies,
+        hit,
+        picked,
+    }
+}
+
+#[test]
+fn a_draft_has_one_line_per_pile() {
+    let merged = merge_piles(vec![
+        pick("a", 1, false, true),
+        pick("b", 1, false, true),
+        pick("a", 2, true, false),
+        pick("b", 1, false, true),
+        pick("c", 1, false, false),
+    ]);
+    assert_eq!(
+        merged,
+        [
+            // Not all of its copies are picked: it asks again.
+            pick("a", 3, true, false),
+            pick("b", 2, false, true),
+            pick("c", 1, false, false),
+        ]
+    );
+}

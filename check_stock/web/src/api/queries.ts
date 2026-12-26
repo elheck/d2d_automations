@@ -1016,57 +1016,96 @@ export function useBulkDraft() {
   return useQuery({ queryKey: keys.bulkDraft, queryFn: () => api.get<DraftView | null>("/api/bulk-lots/draft") });
 }
 
+/**
+ * Changes to the lot in progress are sent one after the other (`scope`), so
+ * each one builds on the draft the one before it saved.
+ */
+const bulkDraftChange = { mutationKey: keys.bulkDraft, scope: { id: "bulk-draft" } };
+
+/** Shows the server's draft; an older answer still on its way must not undo it. */
+async function setBulkDraft(queryClient: QueryClient, draft: DraftView | null) {
+  await queryClient.cancelQueries({ queryKey: keys.bulkDraft });
+  queryClient.setQueryData(keys.bulkDraft, draft);
+}
+
 export function useMakeBulkDraft() {
   const queryClient = useQueryClient();
   return useMutation({
+    ...bulkDraftChange,
     mutationFn: (spec: SpecView) => api.post<DraftView>("/api/bulk-lots/draft", { spec }),
-    onSuccess: (draft) => queryClient.setQueryData(keys.bulkDraft, draft),
+    onSuccess: (draft) => setBulkDraft(queryClient, draft),
   });
 }
 
-/** Ticks picked cards at once; a refusal puts the old state back. */
+/** Ticks picked cards at once; a refusal puts their old ticks back. */
 export function useBulkPicked() {
   const queryClient = useQueryClient();
   return useMutation({
+    ...bulkDraftChange,
     mutationFn: (request: { piles: string[]; picked: boolean }) =>
       api.put<DraftPickedResult>("/api/bulk-lots/draft/picked", request),
     onMutate: async ({ piles, picked }) => {
       await queryClient.cancelQueries({ queryKey: keys.bulkDraft });
-      const before = queryClient.getQueryData<DraftView | null>(keys.bulkDraft);
-      if (before) {
-        const changed = new Set(piles);
-        queryClient.setQueryData<DraftView>(keys.bulkDraft, {
-          ...before,
-          lines: before.lines.map((l) => (changed.has(l.pile) ? { ...l, picked } : l)),
-        });
+      const asked = new Set(piles);
+      const changed = new Set<string>();
+      queryClient.setQueryData<DraftView | null>(
+        keys.bulkDraft,
+        (draft) =>
+          draft && {
+            ...draft,
+            lines: draft.lines.map((l) => {
+              if (!asked.has(l.pile) || l.picked === picked) return l;
+              changed.add(l.pile);
+              return { ...l, picked };
+            }),
+          },
+      );
+      return { changed };
+    },
+    // Only these ticks: the lines may have changed since (a replacement).
+    onError: (_error, { picked }, context) =>
+      queryClient.setQueryData<DraftView | null>(
+        keys.bulkDraft,
+        (draft) =>
+          draft && {
+            ...draft,
+            lines: draft.lines.map((l) => (context?.changed.has(l.pile) ? { ...l, picked: !picked } : l)),
+          },
+      ),
+    // The last change on its way refreshes the page. Not awaited: the next
+    // change must not wait for it.
+    onSettled: () => {
+      if (queryClient.isMutating({ mutationKey: keys.bulkDraft }) <= 1) {
+        void queryClient.invalidateQueries({ queryKey: keys.bulkDraft });
       }
-      return { before };
     },
-    onError: (_error, _request, context) => {
-      if (context?.before !== undefined) queryClient.setQueryData(keys.bulkDraft, context.before);
-    },
-    onSettled: () => queryClient.invalidateQueries({ queryKey: keys.bulkDraft }),
   });
 }
 
 export function useReplaceBulkPile() {
   const queryClient = useQueryClient();
   return useMutation({
+    ...bulkDraftChange,
     mutationFn: (pile: string) => api.post<ReplaceResult>("/api/bulk-lots/draft/replace", { pile }),
-    onSuccess: (result) => queryClient.setQueryData(keys.bulkDraft, result.draft),
+    onSuccess: (result) => setBulkDraft(queryClient, result.draft),
+    // The page may show an old list (e.g. changed on another device).
+    onError: () => void queryClient.invalidateQueries({ queryKey: keys.bulkDraft }),
   });
 }
 
 export function useDropBulkDraft() {
   const queryClient = useQueryClient();
   return useMutation({
+    ...bulkDraftChange,
     mutationFn: () => api.delete<void>("/api/bulk-lots/draft"),
-    onSuccess: () => queryClient.setQueryData(keys.bulkDraft, null),
+    onSuccess: () => setBulkDraft(queryClient, null),
   });
 }
 
+/** Waits for ticks still on their way: only saved ticks go into the lot. */
 export function useFinishBulkLot() {
   return useMutation({
+    ...bulkDraftChange,
     mutationFn: (request: FinishRequest) => api.post<FinishResult>("/api/bulk-lots/finish", request),
   });
 }

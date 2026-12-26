@@ -292,6 +292,129 @@ async fn a_draft_is_picked_replaced_and_finished_with_backup_csv_and_audit() {
     assert_eq!(preview["funnel"]["reserved"], 4);
 }
 
+async fn replace_pile(router: &Router, cookie: &str, pile: &Value) -> Value {
+    let (status, body) = call(
+        router,
+        cookie,
+        Method::POST,
+        "/api/bulk-lots/draft/replace",
+        Some(json!({ "pile": pile })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+/// A draft of 3 copies, up to 2 per name: a full pile and half of another.
+async fn draft_with_half_a_pile(router: &Router, cookie: &str) -> Value {
+    let mut spec = spec(3);
+    spec["max_copies_per_name"] = json!(2);
+    let (status, made) = call(
+        router,
+        cookie,
+        Method::POST,
+        "/api/bulk-lots/draft",
+        Some(json!({ "spec": spec })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    assert_eq!(copies(&made), [2, 1]);
+    made
+}
+
+fn copies(draft: &Value) -> Vec<i64> {
+    let lines = draft["lines"].as_array().unwrap();
+    lines
+        .iter()
+        .map(|l| l["copies"].as_i64().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn replacing_never_lists_a_pile_twice() {
+    // Regression: the replacement took the free copy of a pile already in
+    // the lot as a second line of it, which the page could not take away.
+    let app = stocked().await;
+    let (router, cookie) = user(&app, "seller", &ALL).await;
+    let made = draft_with_half_a_pile(&router, &cookie).await;
+    let half = piles(&made)[1].clone();
+    pick_all(&router, &cookie, &made).await;
+
+    // Other cards come first, and the ticks stay.
+    let mut current = replace_pile(&router, &cookie, &piles(&made)[0]).await["draft"].clone();
+    assert_eq!(copies(&current), [1, 2]);
+    assert_eq!(piles(&current)[0], half);
+    assert_eq!(current["lines"][0]["picked"], true);
+
+    // Until only that pile is left: its line grows and asks to be picked.
+    for _ in 0..4 {
+        let other = piles(&current).into_iter().find(|p| *p != half).unwrap();
+        current = replace_pile(&router, &cookie, &other).await["draft"].clone();
+    }
+    assert_eq!(piles(&current), [half]);
+    assert_eq!(copies(&current), [2]);
+    assert_eq!(current["lines"][0]["picked"], false);
+}
+
+#[tokio::test]
+async fn a_saved_draft_with_a_pile_twice_is_repaired() {
+    let app = stocked().await;
+    let (router, cookie) = user(&app, "seller", &ALL).await;
+    let made = draft_with_half_a_pile(&router, &cookie).await;
+    let half = piles(&made)[1].clone();
+    // As an earlier version saved it.
+    app.state
+        .db
+        .write(|conn| {
+            conn.execute(
+                "UPDATE srv_bulk_lot_drafts SET picks = json_insert(picks, '$[#]', json_extract(picks, '$[1]'))",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+    let (_, view) = call(&router, &cookie, Method::GET, "/api/bulk-lots/draft", None).await;
+    assert_eq!(piles(&view), piles(&made));
+    assert_eq!(copies(&view), [2, 2]);
+    let (status, body) = call(
+        &router,
+        &cookie,
+        Method::PUT,
+        "/api/bulk-lots/draft/picked",
+        Some(json!({ "piles": [half], "picked": true })),
+    )
+    .await;
+    assert_eq!((status, &body["picked"]), (StatusCode::OK, &json!(1)));
+    let (status, done) = finish(&router, &cookie).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["copies"], 2);
+}
+
+#[tokio::test]
+async fn a_tick_during_a_replacement_is_kept() {
+    // Regression: the replacement wrote back the draft it had read before
+    // the tick.
+    let app = stocked().await;
+    let (router, cookie) = user(&app, "seller", &ALL).await;
+    for _ in 0..20 {
+        let made = draft(&router, &cookie, 4).await;
+        let all = piles(&made);
+        let tick = call(
+            &router,
+            &cookie,
+            Method::PUT,
+            "/api/bulk-lots/draft/picked",
+            Some(json!({ "piles": [all[0]], "picked": true })),
+        );
+        let (_, (status, body)) = tokio::join!(replace_pile(&router, &cookie, &all[1]), tick);
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (_, view) = call(&router, &cookie, Method::GET, "/api/bulk-lots/draft", None).await;
+        assert!(!piles(&view).contains(&all[1]));
+        assert_eq!(view["lines"][0]["pile"], all[0]);
+        assert_eq!(view["lines"][0]["picked"], true, "the tick was lost");
+    }
+}
+
 #[tokio::test]
 async fn copies_taken_by_another_lot_meanwhile_are_refused_and_replaced() {
     let app = stocked().await;

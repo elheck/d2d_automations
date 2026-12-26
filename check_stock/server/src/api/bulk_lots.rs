@@ -104,6 +104,22 @@ fn not_found() -> ApiError {
     )
 }
 
+fn no_draft() -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "no_draft",
+        "There is no bulk lot in progress",
+    )
+}
+
+fn not_in_draft() -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "not_in_draft",
+        "That card is not in your lot",
+    )
+}
+
 fn spec_of(view: &SpecView) -> Result<LotSpec, ApiError> {
     view.to_spec().map_err(|m| invalid("invalid_spec", m))
 }
@@ -525,11 +541,7 @@ async fn drop_draft(
     if state.db.write(move |conn| delete_draft(conn, id)).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err(ApiError::new(
-            StatusCode::NOT_FOUND,
-            "no_draft",
-            "There is no bulk lot in progress",
-        ))
+        Err(no_draft())
     }
 }
 
@@ -584,13 +596,7 @@ async fn set_picked(
             Ok(Some(draft.picks.iter().filter(|p| p.picked).count()))
         })
         .await?
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::NOT_FOUND,
-                "not_in_draft",
-                "That card is not in your lot",
-            )
-        })?;
+        .ok_or_else(not_in_draft)?;
     Ok(Json(DraftPickedResult {
         picked: picked as i64,
     }))
@@ -620,34 +626,34 @@ async fn replace_pile(
         return Err(invalid("invalid_pile", "Not a card of the lot"));
     }
     let id = user.id;
-    let Some(mut draft) = state.db.read(move |conn| load_draft(conn, id)).await? else {
-        return Err(ApiError::new(
-            StatusCode::NOT_FOUND,
-            "no_draft",
-            "There is no bulk lot in progress",
-        ));
-    };
-    if !draft.picks.iter().any(|p| p.pile == request.pile) {
-        return Err(ApiError::new(
-            StatusCode::NOT_FOUND,
-            "not_in_draft",
-            "That card is not in your lot",
-        ));
-    }
     let (source, candidates) = current(&state).await?;
-    let (draft, added, view) = blocking(move || {
-        let spec = spec_of(&draft.spec)?;
-        let added = replace(&mut draft, &request.pile, &source, &candidates, &spec);
-        draft.updated_at = crate::migrations::now_utc();
-        let view = draft_view(&draft, &source, &candidates)?;
-        Ok::<_, ApiError>((draft, added, view))
-    })
-    .await??;
-    state
+    // Read and saved in one transaction: a card ticked meanwhile stays ticked.
+    let result = state
         .db
-        .write(move |conn| save_draft(conn, id, &draft))
-        .await?;
-    Ok(Json(ReplaceResult { draft: view, added }))
+        .write(move |conn| {
+            let tx = conn.transaction()?;
+            let Some(mut draft) = load_draft(&tx, id)? else {
+                return Ok(Err(no_draft()));
+            };
+            if !draft.picks.iter().any(|p| p.pile == request.pile) {
+                return Ok(Err(not_in_draft()));
+            }
+            let spec = match spec_of(&draft.spec) {
+                Ok(spec) => spec,
+                Err(e) => return Ok(Err(e)),
+            };
+            let added = replace(&mut draft, &request.pile, &source, &candidates, &spec);
+            draft.updated_at = crate::migrations::now_utc();
+            let view = match draft_view(&draft, &source, &candidates) {
+                Ok(view) => view,
+                Err(e) => return Ok(Err(e)),
+            };
+            save_draft(&tx, id, &draft)?;
+            tx.commit()?;
+            Ok(Ok(ReplaceResult { draft: view, added }))
+        })
+        .await??;
+    Ok(Json(result))
 }
 
 // ── Finish ─────────────────────────────────────────────────────────────────
@@ -841,11 +847,7 @@ async fn finish_lot(
         .await?;
     match outcome {
         Ok(result) => Ok(Json(result)),
-        Err(FinishRefusal::NoDraft) => Err(ApiError::new(
-            StatusCode::NOT_FOUND,
-            "no_draft",
-            "There is no bulk lot in progress",
-        )),
+        Err(FinishRefusal::NoDraft) => Err(no_draft()),
         Err(FinishRefusal::NothingPicked) => Err(invalid(
             "nothing_picked",
             "Mark the cards you picked first: only those go into the lot",

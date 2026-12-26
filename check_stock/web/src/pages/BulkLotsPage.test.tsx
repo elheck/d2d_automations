@@ -1,8 +1,8 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BulkLotView, BulkOptions, BulkPreview, DraftView, LotLine, MeResponse, SpecView } from "../api/types";
 import { renderApp } from "../test/renderApp";
-import { fakeServer, type Call, type Route } from "../test/server";
+import { fakeServer, type Call, type Reply, type Route } from "../test/server";
 import {
   daysText,
   newUnlistedLine,
@@ -301,6 +301,64 @@ describe("bulk lots", () => {
     await user.click(record);
     await waitFor(() => expect(names).toEqual(["bulk_lot_7.csv"]));
     expect(posts(calls, "/api/bulk-lots/finish")[0]?.body).toEqual({ name: "4 Commons", price: 1.5 });
+  });
+
+  it("a refresh that started before a replacement does not bring the old card back", async () => {
+    // Regression: the late answer put the replaced card back on the page,
+    // where every click on it said "That card is not in your lot".
+    const before = draft();
+    const after = draft({ lines: [1, 3, 4, 5].map((i) => line(i, { picked: i === 1 })) });
+    let answerRefresh: (reply: Reply) => void = () => undefined;
+    let loads = 0;
+    server(seller, {
+      "GET /api/bulk-lots/draft": () => {
+        loads += 1;
+        return loads === 1 ? { body: before } : new Promise<Reply>((resolve) => (answerRefresh = resolve));
+      },
+      "PUT /api/bulk-lots/draft/picked": { body: { picked: 1 } },
+      "POST /api/bulk-lots/draft/replace": { body: { draft: after, added: 1 } },
+    });
+    const { user } = renderApp("/bulk-lots");
+    await user.click(await screen.findByRole("tab", { name: "2. Pick (4)" }));
+    const button = (card: string, name: string) =>
+      within(screen.getByRole("article", { name: card })).getByRole("button", { name });
+    await user.click(button("Common 1", "Pick"));
+    await waitFor(() => expect(loads).toBe(2));
+    await user.click(button("Common 2", "Replace"));
+    expect(await screen.findByRole("article", { name: "Common 5" })).toBeInTheDocument();
+    await act(async () => {
+      answerRefresh({ body: before });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(screen.getByRole("article", { name: "Common 5" })).toBeInTheDocument();
+    expect(screen.queryByRole("article", { name: "Common 2" })).not.toBeInTheDocument();
+  });
+
+  it("sends changes one after the other, and a refused tick undoes only itself", async () => {
+    const after = draft({ lines: [1, 3, 4, 5].map((i) => line(i)) });
+    let answerTick: (reply: Reply) => void = () => undefined;
+    let current = draft();
+    const { calls } = server(seller, {
+      "GET /api/bulk-lots/draft": () => ({ body: current }),
+      "PUT /api/bulk-lots/draft/picked": () => new Promise<Reply>((resolve) => (answerTick = resolve)),
+      "POST /api/bulk-lots/draft/replace": () => {
+        current = after;
+        return { body: { draft: after, added: 1 } };
+      },
+    });
+    const { user } = renderApp("/bulk-lots");
+    await user.click(await screen.findByRole("tab", { name: "2. Pick (4)" }));
+    const button = (card: string, name: string) =>
+      within(screen.getByRole("article", { name: card })).getByRole("button", { name });
+    await user.click(button("Common 1", "Pick"));
+    await waitFor(() => expect(button("Common 1", "Picked ✓")).toBeInTheDocument());
+    await user.click(button("Common 2", "Replace"));
+    expect(posts(calls, "/api/bulk-lots/draft/replace")).toHaveLength(0);
+    answerTick({ status: 500, body: { error: { code: "internal", message: "Something went wrong" } } });
+    expect(await screen.findByRole("article", { name: "Common 5" })).toBeInTheDocument();
+    expect(screen.queryByRole("article", { name: "Common 2" })).not.toBeInTheDocument();
+    expect(button("Common 1", "Pick")).toBeInTheDocument();
+    expect(screen.getByText("Something went wrong")).toBeInTheDocument();
   });
 
   it("warns about cards another lot took meanwhile", async () => {

@@ -658,6 +658,54 @@ fn replacing_a_hit_brings_in_another_hit() {
 }
 
 #[test]
+fn a_replacement_prefers_piles_that_are_not_in_the_lot_yet() {
+    // Regression: the free second copy of "B" (already in the lot) came in
+    // as another line of the same pile.
+    let mut cands = vec![
+        cand(0, "A", 0.05, Some(300)),
+        cand(1, "B", 0.05, Some(200)),
+        cand(2, "C", 0.05, Some(100)),
+    ];
+    cands[1].available = 2;
+    let s = LotSpec {
+        max_copies_per_name: 4,
+        ..spec(2)
+    };
+    let mut picks = build_lot(&cands, &s);
+    assert_eq!(names(&cands, &picks), ["A", "B"]);
+    let gone = picks.remove(0);
+    let mut excluded = HashSet::from([gone.candidate]);
+    assert_eq!(names(&cands, &top_up(&cands, &s, &picks, &excluded)), ["C"]);
+    // Without another card, the pile gives its second copy.
+    excluded.insert(2);
+    let added = top_up(&cands, &s, &picks, &excluded);
+    assert_eq!(
+        (names(&cands, &added), copies(&added)),
+        (vec!["B".to_string()], 1)
+    );
+}
+
+#[test]
+fn a_pile_taken_as_hit_and_as_filler_is_one_pick() {
+    let mut cands = vec![cand(0, "Both", 0.20, Some(300))];
+    cands[0].available = 3;
+    let s = LotSpec {
+        hits: 1,
+        hit_min_price: 0.10,
+        max_copies_per_name: 4,
+        ..spec(3)
+    };
+    assert_eq!(
+        build_lot(&cands, &s),
+        [LotPick {
+            candidate: 0,
+            copies: 3,
+            hit: true
+        }]
+    );
+}
+
+#[test]
 fn top_up_of_a_full_lot_adds_nothing() {
     let cands = vec![cand(0, "A", 0.05, Some(300)), cand(1, "B", 0.05, Some(300))];
     let s = spec(1);
