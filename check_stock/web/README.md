@@ -91,7 +91,8 @@ advisory is no longer reported (remove it then). Rules and tests in
   (`handOver` / `takeHandoff`); a reload starts empty. Discards download their
   CSV right away and can download it again from the history.
 - **Picking** and **bulk-lot picking** tick at once like bin moves; the lists
-  are on the server. Finishing a bulk lot downloads its CSV right away; it can
+  are on the server. Changes to a bulk lot in progress are sent one after the
+  other, and a refresh already on its way never overwrites a newer list. Finishing a bulk lot downloads its CSV right away; it can
   be downloaded again from the history.
 - **Repricing**: an editor's changes are saved as their draft while they
   type (`useAutoSave`, `keepalive` on leaving) and published only on
