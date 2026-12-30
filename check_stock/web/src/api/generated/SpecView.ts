@@ -21,7 +21,11 @@ unlisted: Array<UnlistedLine>,
 /**
  * Only stock from these purchase lots; empty = any.
  */
-purchase_lots: Array<string>, rarities: Array<RarityKey>, card_type: CardTypeKey, exclude_basic_lands: boolean, foil: FoilKey, 
+purchase_lots: Array<string>, 
+/**
+ * Not used for tokens (Cardmarket gives them a rarity of their own).
+ */
+rarities: Array<RarityKey>, card_type: CardTypeKey, exclude_basic_lands: boolean, foil: FoilKey, 
 /**
  * Short codes (NM, EX, GD, LP, PL, PO) not allowed.
  */

@@ -30,8 +30,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::Json;
 use check_stock_core::bulk_lot::{
-    default_lot_name, export_file_name, powertools_csv, Candidate, LotSpec, LotSummary, Preset,
-    CONDITIONS,
+    default_lot_name, export_file_name, filler_needed, powertools_csv, Candidate, LotSpec,
+    LotSummary, Preset, CONDITIONS,
 };
 use check_stock_core::cache::ImageCache;
 use check_stock_core::inventory_db::{
@@ -232,7 +232,8 @@ pub struct FunnelView {
     /// Copies whose card type is not known yet.
     pub types_unknown: i64,
     pub hit_pool: i64,
-    /// The first rule that leaves fewer copies than the lot needs.
+    /// The first rule that leaves fewer copies than the lot needs next to its
+    /// guaranteed hits; `None` for a full lot.
     pub bottleneck: Option<String>,
 }
 
@@ -383,7 +384,7 @@ async fn preview_lot(
             unlisted: spec.unlisted_copies() as i64,
             funnel: FunnelView {
                 bottleneck: funnel
-                    .bottleneck(spec.stock_size())
+                    .bottleneck(filler_needed(&spec, &picks))
                     .map(|s| s.label.clone()),
                 steps: funnel
                     .steps

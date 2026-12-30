@@ -214,6 +214,43 @@ describe("bulk lots", () => {
     );
   });
 
+  it("builds a lot of only tokens, by preset or card type", async () => {
+    const { calls } = server(seller, {
+      "GET /api/bulk-lots/options": {
+        body: {
+          ...options,
+          presets: [...options.presets, { label: "100 tokens", spec: { ...spec, size: 100, card_type: "token" } }],
+        },
+      },
+    });
+    const { user } = renderApp("/bulk-lots");
+    const type = await screen.findByLabelText("Card type");
+    await user.click(screen.getByRole("button", { name: "Uncommon" }));
+    await user.selectOptions(type, "Tokens");
+    // Tokens have no card rarity and are no basic lands: nothing to choose.
+    expect(screen.queryByRole("button", { name: "Uncommon" })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Leave out basic lands")).not.toBeInTheDocument();
+    expect(screen.getByText(/Only real tokens, no emblems or helper cards/)).toBeInTheDocument();
+    await waitFor(() =>
+      expect(posts(calls, "/api/bulk-lots/preview").at(-1)?.body).toMatchObject({ spec: { card_type: "token" } }),
+    );
+
+    // Another card type brings the choices back as they were.
+    await user.selectOptions(type, "Any type");
+    expect(screen.getByRole("button", { name: "Uncommon" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByLabelText("Leave out basic lands")).toBeChecked();
+
+    await user.click(screen.getByRole("button", { name: "100 tokens" }));
+    expect(type).toHaveValue("token");
+    expect(screen.getByLabelText("Cards in the lot")).toHaveValue(100);
+    await user.click(screen.getByRole("button", { name: "Add unlisted cards" }));
+    await waitFor(() =>
+      expect(posts(calls, "/api/bulk-lots/preview").at(-1)?.body).toMatchObject({
+        spec: { size: 100, card_type: "token", unlisted: [{ lot: "L3", copies: 100 }] },
+      }),
+    );
+  });
+
   it("shows hits and a short lot with its tightest rule", async () => {
     server(seller, {
       "POST /api/bulk-lots/preview": {
@@ -258,6 +295,27 @@ describe("bulk lots", () => {
     expect(screen.getByRole("button", { name: "Start picking" })).toBeDisabled();
     await user.click(screen.getByRole("button", { name: "Look up card types" }));
     await waitFor(() => expect(posts(calls, "/api/bulk-lots/types/load")).toHaveLength(1));
+  });
+
+  it("a type lookup that stops halfway still shows the cards it found", async () => {
+    // Regression: only a finished lookup refreshed the preview, though a
+    // failed one keeps the types it got.
+    let asked = 0;
+    const { calls } = server(seller, {
+      "POST /api/bulk-lots/preview": { body: preview({ types_needed: 6 }) },
+      "GET /api/bulk-lots/types/status": () => {
+        asked += 1;
+        return {
+          body:
+            asked === 1
+              ? { state: "running", started_at: "x", stage: "Card types", done: 1, total: 2 }
+              : { state: "failed", error: "Scryfall did not answer", at: "x" },
+        };
+      },
+    });
+    renderApp("/bulk-lots");
+    expect(await screen.findByText("Scryfall did not answer")).toBeInTheDocument();
+    await waitFor(() => expect(posts(calls, "/api/bulk-lots/preview")).toHaveLength(2));
   });
 
   it("picks, replaces and finishes with the CSV", async () => {

@@ -14,6 +14,7 @@ fn cand(source: usize, name: &str, price: f64, age: Option<i64>) -> Candidate {
         set_code: "TST".to_string(),
         cn: source.to_string(),
         rarity: Rarity::Common,
+        is_token: false,
         condition: "NM".to_string(),
         language: "English".to_string(),
         is_foil: false,
@@ -121,6 +122,8 @@ fn type_matching_ignores_subtypes() {
     assert!(CardType::NonLand.matches("Instant"));
     assert!(!CardType::NonLand.matches("Land — Desert"));
     assert!(CardType::Any.matches(""));
+    assert!(CardType::Token.matches("Token Creature — Goblin"));
+    assert!(!CardType::Token.matches("Creature — Goblin"));
 }
 
 #[test]
@@ -133,9 +136,51 @@ fn basic_land_names() {
     }
 }
 
+/// Regression: Cardmarket numbers the artworks of a card within a set, and
+/// every basic land of a real export had such a number.
+#[test]
+fn basic_lands_are_recognised_with_cardmarkets_version_number() {
+    for name in ["Plains (V.1)", "Snow-Covered Forest (V.12)", "Island (v.2)"] {
+        assert!(is_basic_land_name(name), "{name}");
+    }
+    for name in ["Forest (V.1) Bear", "Plains (V.)", "Island (V.x)", "(V.1)"] {
+        assert!(!is_basic_land_name(name), "{name}");
+    }
+    let mut cands = vec![
+        cand(0, "Plains (V.2)", 0.05, Some(300)),
+        cand(1, "Bear", 0.05, Some(10)),
+    ];
+    cands[0].rarity = Rarity::Other;
+    let s = LotSpec {
+        rarities: BTreeSet::from(Rarity::ALL),
+        ..spec(10)
+    };
+    assert_eq!(names(&cands, &build_lot(&cands, &s)), ["Bear"]);
+}
+
 #[test]
 fn name_key_ignores_case_and_spacing() {
     assert_eq!(name_key("  Llanowar   Elves "), name_key("llanowar elves"));
+}
+
+/// Regression: "Food Token (V.1)" and "Food Token (V.2)" are one card in two
+/// artworks, but went into a lot with "no repeats" side by side.
+#[test]
+fn name_key_ignores_cardmarkets_version_number() {
+    assert_eq!(name_key("Food Token (V.2)"), name_key("Food Token"));
+    assert_eq!(name_key("Food Token (V.2)"), name_key("food token (v.14)"));
+    assert_ne!(
+        name_key("Bear Token (Green 2/2)"),
+        name_key("Bear Token (Green 4/4)")
+    );
+    assert_ne!(name_key("Oddity (V.x)"), name_key("Oddity"));
+    let cands = vec![
+        cand(0, "Swords (V.1)", 0.05, Some(300)),
+        cand(1, "Swords (V.2)", 0.05, Some(200)),
+        cand(2, "Bear", 0.05, Some(100)),
+    ];
+    let picks = build_lot(&cands, &spec(10));
+    assert_eq!(names(&cands, &picks), ["Swords (V.1)", "Bear"]);
 }
 
 // ── Candidates from the CSV ──────────────────────────────────────────────────
@@ -722,6 +767,185 @@ fn top_up_with_an_empty_pool_adds_nothing() {
     assert!(top_up(&cands, &s, &rest, &HashSet::from([picks[0].candidate])).is_empty());
 }
 
+// ── Tokens ───────────────────────────────────────────────────────────────────
+
+/// A real token as Cardmarket exports it.
+fn token(source: usize, name: &str, price: f64) -> Candidate {
+    Candidate {
+        rarity: Rarity::Other,
+        is_token: is_token("Token", name),
+        ..cand(source, name, price, Some(300))
+    }
+}
+
+/// The default rules (commons, no basic lands) with only the card type changed.
+fn tokens(size: usize) -> LotSpec {
+    LotSpec {
+        card_type: CardType::Token,
+        ..spec(size)
+    }
+}
+
+#[test]
+fn real_tokens_have_the_rarity_and_the_word_in_their_name() {
+    for name in [
+        "Goblin Token (Red 1/1)",
+        "Food Token (V.2)",
+        "Clue Token // Art Card (V.2)",
+        "Dwarf Token (R 2/2) // Enduring Story",
+        "Feather TOKEN",
+    ] {
+        assert!(is_token("Token", name), "{name}");
+    }
+    // Emblems, helper cards and game pieces share Cardmarket's rarity.
+    for name in [
+        "The Monarch",
+        "Jaya, Fiery Negotiator Emblem",
+        "Energy Reserve // Energy Reserve",
+        "Event: Villain Mayhem!",
+        "Tokenmaker",
+        "",
+    ] {
+        assert!(!is_token("Token", name), "{name}");
+    }
+    assert!(is_token(" token ", "Goblin Token"));
+    assert!(!is_token("Common", "Token Hoarder"), "an ordinary card");
+}
+
+#[test]
+fn candidates_know_real_tokens() {
+    let card = |name: &str, rarity: &str| Card {
+        name: name.to_string(),
+        rarity: rarity.to_string(),
+        ..csv_card("1", "0.10", "A-0-0-1-L1-R")
+    };
+    let cards = [
+        card("Goblin Token (Red 1/1)", "Token"),
+        card("The Monarch", "Token"),
+        card("Lightning Bolt", "Common"),
+    ];
+    let today = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+    let found = build_candidates(&cards, CAT, &HashMap::new(), &[], today);
+    let flags: Vec<bool> = found.iter().map(|c| c.is_token).collect();
+    assert_eq!(flags, [true, false, false]);
+}
+
+#[test]
+fn a_token_lot_holds_only_real_tokens_whatever_the_rarities() {
+    let mut cands = vec![
+        cand(0, "Common", 0.01, Some(400)),
+        token(1, "Goblin Token", 0.05),
+        token(2, "The Monarch", 0.01),
+        token(3, "Food Token (V.1)", 0.06),
+        token(4, "Food Token (V.2)", 0.07),
+        cand(5, "Forest", 0.01, Some(400)),
+        token(6, "Bear Token", 0.90),
+        token(7, "Elf Token", 0.05),
+        token(8, "Rat Token", 0.05),
+    ];
+    cands[7].is_foil = true;
+    cands[7].price = 0.055;
+    cands[8].age_days = Some(10);
+    let base = LotSpec {
+        min_age_days: 90,
+        ..tokens(10)
+    };
+    for rarities in [
+        BTreeSet::from([Rarity::Common]),
+        BTreeSet::new(),
+        BTreeSet::from(Rarity::ALL),
+    ] {
+        for exclude_basic_lands in [true, false] {
+            let s = LotSpec {
+                rarities: rarities.clone(),
+                exclude_basic_lands,
+                ..base.clone()
+            };
+            // Price cap, finish, age and the repeat limit apply as always.
+            assert_eq!(
+                names(&cands, &build_lot(&cands, &s)),
+                ["Goblin Token", "Food Token (V.1)"]
+            );
+        }
+    }
+    let any_finish = LotSpec {
+        foil: FoilFilter::Any,
+        hits: 1,
+        ..base
+    };
+    assert_eq!(
+        names(&cands, &build_lot(&cands, &any_finish)),
+        [
+            "Bear Token",
+            "Goblin Token",
+            "Elf Token",
+            "Food Token (V.1)"
+        ],
+        "a guaranteed hit is a token too"
+    );
+}
+
+#[test]
+fn a_token_lot_needs_no_type_lookup_and_its_funnel_names_tokens() {
+    let cands = vec![
+        cand(0, "Common", 0.05, Some(300)),
+        token(1, "Goblin Token", 0.05),
+        token(2, "Bear Token", 0.90),
+        token(3, "The Monarch", 0.05),
+    ];
+    let s = tokens(3);
+    assert!(type_lookups_needed(&cands, &s).is_empty());
+    let f = funnel(&cands, &s);
+    let steps: Vec<(&str, i64)> = f
+        .steps
+        .iter()
+        .map(|s| (s.label.as_str(), s.copies))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            ("In stock", 4),
+            ("Tokens", 2),
+            ("Non-foil only, condition & language", 2),
+            ("≤ €0.25 per card", 1),
+            ("No repeated card names", 1),
+        ]
+    );
+    assert_eq!(f.types_unknown, 0);
+    let picks = build_lot(&cands, &s);
+    assert_eq!(
+        f.bottleneck(filler_needed(&s, &picks)).unwrap().label,
+        "Tokens"
+    );
+}
+
+#[test]
+fn replacing_a_token_brings_in_another_token() {
+    let cands = vec![
+        cand(0, "Common", 0.01, Some(400)),
+        token(1, "Goblin Token", 0.05),
+        token(2, "The Monarch", 0.01),
+        token(3, "Bear Token", 0.06),
+        token(4, "Elf Token", 0.07),
+    ];
+    let s = tokens(2);
+    let picks = build_lot(&cands, &s);
+    assert_eq!(names(&cands, &picks), ["Goblin Token", "Bear Token"]);
+    let added = top_up(&cands, &s, &picks[1..], &HashSet::from([1]));
+    assert_eq!(names(&cands, &added), ["Elf Token"]);
+}
+
+#[test]
+fn unlisted_copies_join_a_token_lot() {
+    let cands = vec![token(0, "Goblin Token", 0.05), token(1, "Bear Token", 0.06)];
+    let s = LotSpec {
+        unlisted: unlisted(&[("L13", 70)]),
+        ..tokens(71)
+    };
+    assert_eq!(names(&cands, &build_lot(&cands, &s)), ["Goblin Token"]);
+    assert_eq!(default_lot_name(&s), "71 Tokens");
+}
+
 // ── Funnel and type lookups ──────────────────────────────────────────────────
 
 #[test]
@@ -743,6 +967,30 @@ fn funnel_counts_copies_after_each_filter() {
     assert_eq!(f.bottleneck(100).unwrap().label, "In stock");
     assert_eq!(f.bottleneck(4).unwrap().label, "Basic lands excluded");
     assert!(f.bottleneck(1).is_none());
+}
+
+/// Regression: guaranteed hits fill a part of the lot, but a full lot still
+/// had a "tightest rule" when the filler alone could not fill all of it.
+#[test]
+fn hits_count_before_a_rule_is_called_the_tightest() {
+    let cands = vec![
+        cand(0, "A", 0.05, Some(300)),
+        cand(1, "B", 0.05, Some(300)),
+        cand(2, "Hit", 0.90, Some(300)),
+    ];
+    let tightest = |size: usize| {
+        let s = LotSpec {
+            hits: 1,
+            ..spec(size)
+        };
+        let picks = build_lot(&cands, &s);
+        let step = funnel(&cands, &s)
+            .bottleneck(filler_needed(&s, &picks))
+            .map(|step| step.label.clone());
+        (copies(&picks), step)
+    };
+    assert_eq!(tightest(3), (3, None), "the lot is full");
+    assert_eq!(tightest(4), (3, Some("≤ €0.25 per card".to_string())));
 }
 
 #[test]
@@ -862,6 +1110,13 @@ fn default_names() {
         ..spec(30)
     };
     assert_eq!(default_lot_name(&creatures), "30 Common Creatures");
+    // The rarity chips do not apply, so the name leaves them out.
+    assert_eq!(default_lot_name(&tokens(100)), "100 Tokens");
+    let foils = LotSpec {
+        foil: FoilFilter::FoilOnly,
+        ..tokens(20)
+    };
+    assert_eq!(default_lot_name(&foils), "20 Tokens (Foil)");
 }
 
 #[test]
@@ -880,6 +1135,10 @@ fn presets_set_the_lot_definition_only() {
     Preset::Uncommons.apply(&mut s);
     assert_eq!((s.size, s.card_type), (50, CardType::Any));
     assert_eq!(s.rarities, BTreeSet::from([Rarity::Uncommon]));
+    Preset::Tokens.apply(&mut s);
+    assert_eq!((s.size, s.card_type), (100, CardType::Token));
+    assert_eq!(s.rarities, BTreeSet::from([Rarity::Uncommon]), "kept");
+    assert!(s.excluded_languages.contains("German"), "kept");
 }
 
 #[test]

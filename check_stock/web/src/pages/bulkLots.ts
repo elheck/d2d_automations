@@ -19,6 +19,7 @@ export const CARD_TYPES: { key: CardTypeKey; label: string }[] = [
   { key: "enchantment", label: "Enchantments" },
   { key: "planeswalker", label: "Planeswalkers" },
   { key: "non_land", label: "Non-land cards" },
+  { key: "token", label: "Tokens" },
 ];
 
 export const FOILS: { key: FoilKey; label: string }[] = [
