@@ -211,6 +211,32 @@ async fn options_and_preview_follow_the_rules() {
 }
 
 #[tokio::test]
+async fn a_full_lot_with_hits_names_no_tightest_rule() {
+    let app = stocked().await;
+    let (router, cookie) = user(&app, "builder", &["bulk_lot.build"]).await;
+    // Six commons at €0.10 and the rare at €0.10: with a cap of €0.05 only
+    // the hits are left, and they fill the lot.
+    let mut hits = spec(3);
+    hits["max_price"] = json!(0.05);
+    hits["hits"] = json!(3);
+    hits["hit_min_price"] = json!(0.1);
+    for (size, bottleneck) in [(3, Value::Null), (5, json!("≤ €0.05 per card"))] {
+        hits["size"] = json!(size);
+        let (status, preview) = call(
+            &router,
+            &cookie,
+            Method::POST,
+            "/api/bulk-lots/preview",
+            Some(json!({ "spec": hits })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert_eq!(preview["summary"]["copies"], 3);
+        assert_eq!(preview["funnel"]["bottleneck"], bottleneck, "size {size}");
+    }
+}
+
+#[tokio::test]
 async fn a_draft_is_picked_replaced_and_finished_with_backup_csv_and_audit() {
     let app = stocked().await;
     let (router, cookie) = user(&app, "seller", &ALL).await;
@@ -1148,4 +1174,125 @@ async fn a_lot_with_unpicked_stock_lines_is_refused_even_with_unlisted_copies() 
     let (status, body) = finish(&router, &cookie).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["error"]["code"], "nothing_picked");
+}
+
+/// A tokens-only lot from choosing to the CSV: no rarity, no Scryfall (the
+/// app has none here), no emblems, together with unlisted cards.
+#[tokio::test]
+async fn a_lot_of_only_tokens_is_built_replaced_and_finished() {
+    let app = TestApp::new();
+    let mut csv = export();
+    for (id, name) in [
+        (11, "Goblin Token (Red 1/1)"),
+        (12, "Food Token (V.1)"),
+        (13, "Clue Token // Art Card"),
+        (14, "The Monarch"),
+        (15, "Bear Token (Green 2/2)"),
+    ] {
+        csv.push_str(&format!(
+            "{id},1,{name},Test Tokens,TTST,T {id}/9,NM,English,,,Regular,0.10,,A-0-1-{id}-L3-R,,,,,Token,\n"
+        ));
+    }
+    app.state
+        .db
+        .write(move |conn| {
+            let cards = parse_csv(csv.as_bytes(), 100).unwrap();
+            sync_inventory_on_conn(conn, &cards, DEFAULT_CATEGORY, "2025-01-01")?;
+            Ok(keep_file(conn, &csv))
+        })
+        .await
+        .unwrap();
+    know_l13(&app).await;
+    let (router, cookie) = user(&app, "seller", &ALL).await;
+
+    let (_, options) = call(
+        &router,
+        &cookie,
+        Method::GET,
+        "/api/bulk-lots/options",
+        None,
+    )
+    .await;
+    let preset = options["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["label"] == "100 tokens")
+        .expect("a preset for tokens");
+    let mut spec = preset["spec"].clone();
+    assert_eq!(spec["card_type"], "token");
+    assert_eq!(spec["size"], 100);
+    spec["size"] = json!(10);
+
+    let (_, all) = call(
+        &router,
+        &cookie,
+        Method::POST,
+        "/api/bulk-lots/preview",
+        Some(json!({ "spec": spec })),
+    )
+    .await;
+    assert_eq!(all["summary"]["copies"], 4, "four real tokens: {all}");
+    assert_eq!(all["types_needed"], 0);
+    assert_eq!(all["default_name"], "10 Tokens");
+    assert_eq!(all["funnel"]["bottleneck"], "Tokens");
+
+    // 3 tokens from the stock and 2 that were never listed.
+    spec["size"] = json!(5);
+    spec["unlisted"] = json!([{ "lot": "L13", "copies": 2 }]);
+    spec["rarities"] = json!([]);
+    let (status, made) = call(
+        &router,
+        &cookie,
+        Method::POST,
+        "/api/bulk-lots/draft",
+        Some(json!({ "spec": spec })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let names = |draft: &Value| -> Vec<String> {
+        draft["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let before = names(&made);
+    assert_eq!(before.len(), 3);
+    let replaced = replace_pile(&router, &cookie, &made["lines"][0]["pile"]).await;
+    assert_eq!(replaced["added"], 1);
+    let after = names(&replaced["draft"]);
+    assert_eq!(after.len(), 3);
+    assert!(!after.contains(&before[0]));
+    assert!(after.iter().all(|n| n.contains("Token")), "{after:?}");
+
+    pick_all(&router, &cookie, &replaced["draft"]).await;
+    let (status, done) = call(
+        &router,
+        &cookie,
+        Method::POST,
+        "/api/bulk-lots/finish",
+        Some(json!({ "name": "5 Tokens", "price": 1.0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(
+        (done["copies"].clone(), done["unlisted_copies"].clone()),
+        (json!(3), json!(2))
+    );
+    let id = done["id"].as_i64().unwrap();
+    let (_, _, csv) = send(
+        &router,
+        request(
+            Method::GET,
+            &format!("/api/bulk-lots/{id}/csv"),
+            None,
+            Some(&cookie),
+        ),
+    )
+    .await;
+    let csv = csv.as_str().unwrap();
+    assert_eq!(csv.lines().count(), 4, "header + 3 tokens: {csv}");
+    assert!(csv.lines().skip(1).all(|l| l.contains("Token")), "{csv}");
 }

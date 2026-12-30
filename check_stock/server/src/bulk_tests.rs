@@ -122,6 +122,17 @@ fn every_rule_is_checked() {
     assert_eq!(SpecView::from(&spec), ok);
 }
 
+#[test]
+fn tokens_need_no_rarity() {
+    let mut tokens = view();
+    tokens.card_type = CardTypeKey::Token;
+    tokens.rarities.clear();
+    let spec = tokens.to_spec().unwrap();
+    assert_eq!(spec.card_type, CardType::Token);
+    assert_eq!(SpecView::from(&spec), tokens);
+    assert_eq!(serde_json::to_value(&tokens).unwrap()["card_type"], "token");
+}
+
 fn unlisted(lot: &str, copies: u32) -> UnlistedLine {
     UnlistedLine {
         lot: lot.to_string(),

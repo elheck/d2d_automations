@@ -1,5 +1,5 @@
 //! Bulk lot builder — which inventory copies go into a lot such as
-//! "100 commons" or "100 non-basic lands".
+//! "100 commons", "100 non-basic lands" or "100 tokens".
 //!
 //! Pure logic: no egui, no database, no network. The screen feeds it the
 //! loaded inventory CSV rows (as [`Candidate`]s), the user's [`LotSpec`], and
@@ -76,8 +76,9 @@ impl Rarity {
     }
 }
 
-/// Card type a lot is restricted to. Anything but [`CardType::Any`] needs the
-/// card's type line, which the Cardmarket export does not carry.
+/// Card type a lot is restricted to. Anything but [`CardType::Any`] and
+/// [`CardType::Token`] needs the card's type line, which the Cardmarket export
+/// does not carry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardType {
     Any,
@@ -88,10 +89,12 @@ pub enum CardType {
     Enchantment,
     Planeswalker,
     NonLand,
+    /// Real tokens only (see [`is_token`]); told from the export itself.
+    Token,
 }
 
 impl CardType {
-    pub const ALL: [CardType; 8] = [
+    pub const ALL: [CardType; 9] = [
         CardType::Any,
         CardType::NonBasicLand,
         CardType::Creature,
@@ -100,6 +103,7 @@ impl CardType {
         CardType::Enchantment,
         CardType::Planeswalker,
         CardType::NonLand,
+        CardType::Token,
     ];
 
     pub fn label(self) -> &'static str {
@@ -112,12 +116,19 @@ impl CardType {
             CardType::Enchantment => "Enchantments",
             CardType::Planeswalker => "Planeswalkers",
             CardType::NonLand => "Non-land cards",
+            CardType::Token => "Tokens",
         }
     }
 
     /// Whether matching needs the card's type line.
     pub fn needs_type_line(self) -> bool {
-        self != CardType::Any
+        !matches!(self, CardType::Any | CardType::Token)
+    }
+
+    /// Whether the rarity filter applies. Cardmarket gives tokens a rarity of
+    /// their own, so the chosen rarities would leave none of them.
+    pub fn uses_rarity(self) -> bool {
+        self != CardType::Token
     }
 
     /// Whether a front-face type line (`"Artifact Creature — Golem"`) fits.
@@ -133,6 +144,7 @@ impl CardType {
             CardType::Enchantment => has("Enchantment"),
             CardType::Planeswalker => has("Planeswalker"),
             CardType::NonLand => !has("Land"),
+            CardType::Token => has("Token"),
         }
     }
 }
@@ -210,6 +222,7 @@ pub struct LotSpec {
     pub unlisted: Vec<UnlistedCopies>,
     /// Only stock from these purchase lots (`L13`); empty = any.
     pub purchase_lots: BTreeSet<String>,
+    /// Not used by a card type without [`CardType::uses_rarity`].
     pub rarities: BTreeSet<Rarity>,
     pub card_type: CardType,
     /// Leave out basic lands (recognised by name, or by type line when known).
@@ -278,16 +291,23 @@ pub enum Preset {
     Commons,
     Uncommons,
     NonBasicLands,
+    Tokens,
 }
 
 impl Preset {
-    pub const ALL: [Preset; 3] = [Preset::Commons, Preset::Uncommons, Preset::NonBasicLands];
+    pub const ALL: [Preset; 4] = [
+        Preset::Commons,
+        Preset::Uncommons,
+        Preset::NonBasicLands,
+        Preset::Tokens,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Preset::Commons => "100 commons",
             Preset::Uncommons => "50 uncommons",
             Preset::NonBasicLands => "100 non-basic lands",
+            Preset::Tokens => "100 tokens",
         }
     }
 
@@ -320,6 +340,12 @@ impl Preset {
                 spec.card_type = CardType::NonBasicLand;
                 spec.max_price = 0.25;
             }
+            // The rarities stay: they do not apply to tokens.
+            Preset::Tokens => {
+                spec.size = 100;
+                spec.card_type = CardType::Token;
+                spec.max_price = 0.25;
+            }
         }
     }
 }
@@ -332,12 +358,14 @@ pub struct Candidate {
     /// Article key of the variant (see [`card_variant_key`]).
     pub variant: String,
     pub name: String,
-    /// Name used for the repeat limit (case- and spacing-insensitive).
+    /// Name used for the repeat limit (see [`name_key`]).
     pub name_key: String,
     pub set_name: String,
     pub set_code: String,
     pub cn: String,
     pub rarity: Rarity,
+    /// A real token (see [`is_token`]).
+    pub is_token: bool,
     /// Canonical condition (`"NM"`).
     pub condition: String,
     pub language: String,
@@ -379,18 +407,42 @@ fn has_type(front_type: &str, t: &str) -> bool {
         .any(|w| w.eq_ignore_ascii_case(t))
 }
 
+/// Whether a row is a real token. Cardmarket's rarity "Token" also covers
+/// emblems, helper cards ("The Monarch") and game pieces of special products,
+/// so the name has to say "Token" too (`"Food Token // Clue Token"`).
+pub fn is_token(rarity: &str, name: &str) -> bool {
+    rarity.trim().eq_ignore_ascii_case("token")
+        && name
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| word.eq_ignore_ascii_case("token"))
+}
+
+/// `name` without the version number Cardmarket appends when a set has a card
+/// in several artworks (`"Plains (V.2)"` → `"Plains"`).
+fn without_version(name: &str) -> &str {
+    let name = name.trim();
+    let base = name.rsplit_once(" (").and_then(|(base, tag)| {
+        let number = tag.strip_prefix(['V', 'v'])?.strip_prefix('.')?;
+        let number = number.strip_suffix(')')?;
+        (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some(base)
+    });
+    base.unwrap_or(name).trim_end()
+}
+
 /// Basic land names, including Wastes and the snow-covered versions.
 pub fn is_basic_land_name(name: &str) -> bool {
-    let front = name.split(" // ").next().unwrap_or(name).trim();
+    let front = without_version(name.split(" // ").next().unwrap_or(name));
     let base = front.strip_prefix("Snow-Covered ").unwrap_or(front).trim();
     ["Plains", "Island", "Swamp", "Mountain", "Forest", "Wastes"]
         .iter()
         .any(|b| b.eq_ignore_ascii_case(base))
 }
 
-/// Key for the "no repeats" rule: printings of one card share it.
+/// Key for the "no repeats" rule: printings and artworks (`"(V.2)"`) of one
+/// card share it.
 pub fn name_key(name: &str) -> String {
-    name.split_whitespace()
+    without_version(name)
+        .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
@@ -441,6 +493,7 @@ pub fn build_candidates(
                 set_code: card.set_code.clone(),
                 cn: card.cn.clone(),
                 rarity: Rarity::parse(&card.rarity),
+                is_token: is_token(&card.rarity, &card.name),
                 condition: canonical_condition(&card.condition),
                 language: card.language.trim().to_string(),
                 is_foil: card.is_foil_card(),
@@ -485,12 +538,15 @@ fn reserve_pending(candidates: &mut [Candidate], pending: &[PendingRemoval]) {
 // ── Matching ────────────────────────────────────────────────────────────────
 
 fn passes_rarity(c: &Candidate, spec: &LotSpec) -> bool {
-    spec.rarities.contains(&c.rarity)
+    !spec.card_type.uses_rarity() || spec.rarities.contains(&c.rarity)
 }
 
 /// Type filter plus the basic-land rule. A card whose type line is needed but
 /// unknown does not pass.
 fn passes_type(c: &Candidate, spec: &LotSpec) -> bool {
+    if spec.card_type == CardType::Token {
+        return c.is_token;
+    }
     if spec.exclude_basic_lands && c.is_basic_land() {
         return false;
     }
@@ -596,11 +652,20 @@ fn lot_number(lot: &str) -> u64 {
 }
 
 impl Funnel {
-    /// The first filter that leaves fewer than `size` copies (pass
-    /// [`LotSpec::stock_size`]).
-    pub fn bottleneck(&self, size: usize) -> Option<&FunnelStep> {
-        self.steps.iter().find(|s| s.copies < size as i64)
+    /// The first filter that leaves fewer than `needed` copies (pass
+    /// [`filler_needed`]: the filters are the filler's, hits come on top).
+    pub fn bottleneck(&self, needed: usize) -> Option<&FunnelStep> {
+        self.steps.iter().find(|s| s.copies < needed as i64)
     }
+}
+
+/// Copies the filler has to bring: the stock's share of the lot minus the
+/// guaranteed hits among `picks`.
+pub fn filler_needed(spec: &LotSpec, picks: &[LotPick]) -> usize {
+    let hits: i64 = picks.iter().filter(|p| p.hit).map(|p| p.copies).sum();
+    // A pile taken as hit and as filler counts all its copies as hits.
+    let hits = usize::try_from(hits).unwrap_or(0).min(spec.hits);
+    spec.stock_size().saturating_sub(hits)
 }
 
 pub fn funnel(candidates: &[Candidate], spec: &LotSpec) -> Funnel {
@@ -646,14 +711,16 @@ pub fn funnel(candidates: &[Candidate], spec: &LotSpec) -> Funnel {
         .filter(|r| spec.rarities.contains(r))
         .map(|r| r.label())
         .collect();
-    push(
-        if rarity_labels.is_empty() {
-            "Rarity (none selected)".to_string()
-        } else {
-            rarity_labels.join(", ")
-        },
-        &rarity,
-    );
+    if spec.card_type.uses_rarity() {
+        push(
+            if rarity_labels.is_empty() {
+                "Rarity (none selected)".to_string()
+            } else {
+                rarity_labels.join(", ")
+            },
+            &rarity,
+        );
+    }
 
     let types_unknown = if spec.card_type.needs_type_line() {
         rarity
@@ -668,7 +735,7 @@ pub fn funnel(candidates: &[Candidate], spec: &LotSpec) -> Funnel {
         .into_iter()
         .filter(|c| passes_type(c, spec))
         .collect();
-    if spec.card_type.needs_type_line() || spec.exclude_basic_lands {
+    if spec.card_type != CardType::Any || spec.exclude_basic_lands {
         let label = match (spec.card_type, spec.exclude_basic_lands) {
             (CardType::Any, _) => "Basic lands excluded".to_string(),
             (t, _) => t.label().to_string(),
@@ -1068,9 +1135,12 @@ pub fn summarize<'a>(
     s
 }
 
-/// Suggested lot name, e.g. "100 Commons" or "100 Non-Basic Lands".
+/// Suggested lot name, e.g. "100 Commons", "100 Non-Basic Lands" or
+/// "100 Tokens".
 pub fn default_lot_name(spec: &LotSpec) -> String {
-    let single = |r: Rarity| spec.rarities.len() == 1 && spec.rarities.contains(&r);
+    let single = |r: Rarity| {
+        spec.card_type.uses_rarity() && spec.rarities.len() == 1 && spec.rarities.contains(&r)
+    };
     let rarity = Rarity::ALL[..4]
         .iter()
         .copied()

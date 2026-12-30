@@ -251,11 +251,16 @@ function Choose({ options, hasDraft, onStart }: { options: BulkOptions; hasDraft
     list.includes(value) ? list.filter((v) => v !== value) : [...list, value];
   const p = preview.data;
   const running = types.data?.state === "running";
+  // Rarities and basic lands do not apply to tokens; the choices are kept for
+  // when another card type is picked again.
+  const tokensOnly = spec.card_type === "token";
 
-  // When a type lookup ends, the preview has new cards to show.
+  // When a type lookup ends, the preview has new cards to show: one that
+  // stopped early keeps the types it got.
   const lastState = types.data?.state;
   useEffect(() => {
-    if (lastState === "finished") void queryClient.invalidateQueries({ queryKey: ["bulk-preview"] });
+    if (lastState === "finished" || lastState === "failed" || lastState === "cancelled")
+      void queryClient.invalidateQueries({ queryKey: ["bulk-preview"] });
   }, [lastState, queryClient]);
 
   return (
@@ -314,21 +319,31 @@ function Choose({ options, hasDraft, onStart }: { options: BulkOptions; hasDraft
           <UnlistedLines options={options} spec={spec} onChange={update} />
 
           <RuleGroup title="Cards">
-            <Field label="Rarity">
-              <div className="chip-row">
-                {RARITIES.map((r) => (
-                  <Chip
-                    key={r.key}
-                    on={spec.rarities.includes(r.key)}
-                    onClick={() => update({ rarities: toggle(spec.rarities, r.key) })}
-                    title={r.key === "other" ? "Tokens, basic lands, specials and other rarities" : undefined}
-                  >
-                    {r.key === "other" ? "Other" : r.label}
-                  </Chip>
-                ))}
-              </div>
-            </Field>
-            <Field label="Card type" htmlFor="bulk-type">
+            {!tokensOnly && (
+              <Field label="Rarity">
+                <div className="chip-row">
+                  {RARITIES.map((r) => (
+                    <Chip
+                      key={r.key}
+                      on={spec.rarities.includes(r.key)}
+                      onClick={() => update({ rarities: toggle(spec.rarities, r.key) })}
+                      title={r.key === "other" ? "Tokens, basic lands, specials and other rarities" : undefined}
+                    >
+                      {r.key === "other" ? "Other" : r.label}
+                    </Chip>
+                  ))}
+                </div>
+              </Field>
+            )}
+            <Field
+              label="Card type"
+              htmlFor="bulk-type"
+              hint={
+                tokensOnly
+                  ? "Only real tokens, no emblems or helper cards. They have no card rarity, so there is nothing to choose for it."
+                  : undefined
+              }
+            >
               <select
                 id="bulk-type"
                 className="rule-select"
@@ -342,14 +357,16 @@ function Choose({ options, hasDraft, onStart }: { options: BulkOptions; hasDraft
                 ))}
               </select>
             </Field>
-            <label className="switch">
-              <input
-                type="checkbox"
-                checked={spec.exclude_basic_lands}
-                onChange={(e) => update({ exclude_basic_lands: e.target.checked })}
-              />
-              <span>Leave out basic lands</span>
-            </label>
+            {!tokensOnly && (
+              <label className="switch">
+                <input
+                  type="checkbox"
+                  checked={spec.exclude_basic_lands}
+                  onChange={(e) => update({ exclude_basic_lands: e.target.checked })}
+                />
+                <span>Leave out basic lands</span>
+              </label>
+            )}
             <Field label="Finish">
               <div className="segmented" role="group" aria-label="Finish">
                 {FOILS.map((f) => (

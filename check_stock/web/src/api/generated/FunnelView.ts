@@ -11,6 +11,7 @@ reserved: number,
  */
 types_unknown: number, hit_pool: number, 
 /**
- * The first rule that leaves fewer copies than the lot needs.
+ * The first rule that leaves fewer copies than the lot needs next to its
+ * guaranteed hits; `None` for a full lot.
  */
 bottleneck: string | null, };

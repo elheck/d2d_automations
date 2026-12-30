@@ -60,7 +60,7 @@ time of the data they use.
 - **Picking** (`/picking`): a picking list in shelf order, saved per user
   (made on the PC, ticked on the phone).
 - **Bulk lots** (`/bulk-lots`): bundle old, cheap singles into one Cardmarket
-  lot such as "100 commons" or "100 non-basic lands".
+  lot such as "100 commons", "100 non-basic lands" or "100 tokens".
   1. **Choose cards:** start from a preset or set the rules (size, rarity,
      card type, basic lands, finish, condition, language, max price per
      card, minimum time in stock, copies per card name, optional guaranteed
@@ -68,7 +68,11 @@ time of the data they use.
      neighbouring bins that can fill it. Equally good cards are drawn at
      random, never by name, and "Shuffle again" draws a different mix. A
      funnel names the rule that limits a lot that comes up short. Card
-     types come from Scryfall and are cached. **Unlisted cards:** cards
+     types come from Scryfall and are cached. **Tokens** need no Scryfall:
+     the card type "Tokens" (or the preset "100 tokens") takes only real
+     tokens, i.e. cards with Cardmarket's rarity "Token" and "Token" in the
+     name, so no emblems or helper cards such as The Monarch. The rarity and
+     basic-land choices do not apply to them. **Unlisted cards:** cards
      from a purchase lot that were never put into the inventory (e.g. 70
      tokens from L13) are added as a count per purchase lot; the stock then
      fills only the rest of the lot. A filter takes the stock from chosen

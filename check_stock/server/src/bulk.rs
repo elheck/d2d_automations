@@ -18,6 +18,10 @@
 //! - Card types come from Scryfall for cards of the stock only, as a shared
 //!   background job, cached in the data folder.
 //!
+//! Owner-confirmed (2026-12-30): a tokens-only lot holds real tokens only
+//! (core's `is_token`: Cardmarket's rarity "Token" and "Token" in the name),
+//! no emblems or helper cards. It needs no type lookup.
+//!
 //! Owner-confirmed (2026-12-09): a lot may also hold copies that were never
 //! in the inventory, as `(purchase lot, copies)` lines in the spec. They count
 //! in the lot size (the stock fills only the rest), share the lot price and
@@ -87,6 +91,7 @@ pub enum CardTypeKey {
     Enchantment,
     Planeswalker,
     NonLand,
+    Token,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -135,6 +140,7 @@ pub struct SpecView {
     /// Only stock from these purchase lots; empty = any.
     #[serde(default)]
     pub purchase_lots: Vec<String>,
+    /// Not used for tokens (Cardmarket gives them a rarity of their own).
     pub rarities: Vec<RarityKey>,
     pub card_type: CardTypeKey,
     pub exclude_basic_lands: bool,
@@ -187,6 +193,7 @@ fn card_type(k: CardTypeKey) -> CardType {
         CardTypeKey::Enchantment => CardType::Enchantment,
         CardTypeKey::Planeswalker => CardType::Planeswalker,
         CardTypeKey::NonLand => CardType::NonLand,
+        CardTypeKey::Token => CardType::Token,
     }
 }
 
@@ -200,6 +207,7 @@ fn card_type_key(t: CardType) -> CardTypeKey {
         CardType::Enchantment => CardTypeKey::Enchantment,
         CardType::Planeswalker => CardTypeKey::Planeswalker,
         CardType::NonLand => CardTypeKey::NonLand,
+        CardType::Token => CardTypeKey::Token,
     }
 }
 
@@ -275,7 +283,7 @@ impl SpecView {
         if !(1..=MAX_LOT_SIZE).contains(&size) {
             return Err("The lot size must be 1 to 1,000 copies");
         }
-        if self.rarities.is_empty() {
+        if self.rarities.is_empty() && card_type(self.card_type).uses_rarity() {
             return Err("Choose at least one rarity");
         }
         if self

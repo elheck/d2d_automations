@@ -61,7 +61,8 @@ advisory is no longer reported (remove it then). Rules and tests in
 - **Packages:** `.npmrc` sets `ignore-scripts=true` (no install scripts) and
   `engine-strict=true` (Node 24 only). `package-lock.json` is committed;
   install with `npm ci`. An `overrides` entry pins `minimatch` 11 for
-  typescript-eslint (fixes GHSA-g3hv-75wg-m249 in the lint tooling).
+  typescript-eslint, from 11.0.25 on (fixes GHSA-g3hv-75wg-m249 and
+  GHSA-p9q2-3w37-w9wr in the lint tooling).
 - Tablet first: touch targets at least 44 px, no sideways scrolling.
 - **Images and links come from the server.** Card images are loaded from the
   server's own `/api/singles/image/…` (CSP `img-src 'self'`; the browser never
