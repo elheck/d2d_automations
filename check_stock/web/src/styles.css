@@ -1464,6 +1464,9 @@ code {
   text-decoration: line-through;
   text-decoration-color: color-mix(in srgb, var(--muted) 60%, transparent);
 }
+.chip--neutral[aria-pressed="false"] {
+  text-decoration: none;
+}
 .chip:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
@@ -1480,6 +1483,13 @@ code {
 }
 .bulk-result > .notice {
   margin: 0.75rem 0 0;
+}
+.bulk-result > .panel:first-child {
+  margin-top: 0;
+}
+.rule-group > .notice,
+.rule-group > .rule-field__hint {
+  margin: 0;
 }
 .stats {
   display: grid;

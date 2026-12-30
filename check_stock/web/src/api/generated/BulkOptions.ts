@@ -13,4 +13,9 @@ languages: Array<LanguageCount>,
  * Purchase lots the data knows (for unlisted cards and the lot filter),
  * in lot-number order.
  */
-purchase_lots: Array<string>, max_unlisted_lines: number, max_lot_price: number, max_name_chars: number, };
+purchase_lots: Array<string>, 
+/**
+ * Copies in stock without a purchase lot; the lot filter offers them as
+ * `L0`, unlisted cards cannot name it.
+ */
+stock_without_lot: number, max_unlisted_lines: number, max_lot_price: number, max_name_chars: number, };

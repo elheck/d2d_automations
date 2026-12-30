@@ -42,22 +42,34 @@ export function Field({
   );
 }
 
-/** A toggle chip (pressed = included). */
+/**
+ * A toggle chip (pressed = included). Not pressed means excluded and is struck
+ * through, unless the chip is `neutral`: then it is just not chosen.
+ */
 export function Chip({
   on,
   onClick,
   children,
   title,
   disabled,
+  neutral,
 }: {
   on: boolean;
   onClick: () => void;
   children: ReactNode;
   title?: string;
   disabled?: boolean;
+  neutral?: boolean;
 }) {
   return (
-    <button type="button" className="chip" aria-pressed={on} onClick={onClick} title={title} disabled={disabled}>
+    <button
+      type="button"
+      className={neutral ? "chip chip--neutral" : "chip"}
+      aria-pressed={on}
+      onClick={onClick}
+      title={title}
+      disabled={disabled}
+    >
       {children}
     </button>
   );

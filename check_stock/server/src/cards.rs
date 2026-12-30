@@ -16,10 +16,16 @@
 //!   whole server, so users cannot get the server banned there.
 //! - Printings Scryfall does not know are not cached: made-up keys never
 //!   fill the disk.
+//! - A lookup by Cardmarket product id ([`CardLookup::stock_image`]) is only
+//!   for cards of the server's stock. Callers pass the id from the stock, never
+//!   one a browser sent; the lookups by set code refuse [`PRODUCT_KEY`]. Ids
+//!   Scryfall does not know are remembered in memory for [`PRODUCT_RETRY`], so
+//!   a page full of such cards does not ask again on every visit.
 
 use check_stock_core::api::scryfall::{fetch_card_from_async, is_scryfall_image_url, ScryfallCard};
 use check_stock_core::cache::{CardCache, ImageCache};
 use check_stock_core::error::ApiError as CoreError;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -33,6 +39,14 @@ pub const SCRYFALL_SPACING: Duration = Duration::from_millis(100);
 
 /// Largest image accepted from Scryfall (their `normal` JPEGs are ~150 KB).
 pub const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Where Scryfall looks a card up by its Cardmarket product id
+/// (`/cards/cardmarket/{id}`): used in place of a set code, also in the caches.
+/// No set code is that long, so the entries never meet.
+const PRODUCT_KEY: &str = "cardmarket";
+
+/// How long a product id Scryfall does not know is not asked for again.
+const PRODUCT_RETRY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Timeout for one image download.
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -85,6 +99,8 @@ pub struct CardLookup {
     allow_image_url: fn(&str) -> bool,
     cards: Arc<Mutex<CardCache>>,
     images: Arc<ImageCache>,
+    /// Product ids of the stock Scryfall did not know, and when it said so.
+    unknown_products: Mutex<HashMap<u64, Instant>>,
     /// Earliest time the next Scryfall API request may start.
     next_request: tokio::sync::Mutex<Instant>,
     spacing: Duration,
@@ -125,6 +141,7 @@ impl CardLookup {
             allow_image_url,
             cards: Arc::new(Mutex::new(CardCache::load_in(cache_root))),
             images: Arc::new(ImageCache::in_root(cache_root)),
+            unknown_products: Mutex::new(HashMap::new()),
             next_request: tokio::sync::Mutex::new(Instant::now()),
             spacing,
             image_client,
@@ -137,9 +154,18 @@ impl CardLookup {
         set_code: &str,
         collector_number: &str,
     ) -> Result<ScryfallCard, LookupError> {
-        if !ImageCache::is_safe_key(set_code, collector_number) {
+        if !is_printing(set_code, collector_number) {
             return Err(LookupError::InvalidKey);
         }
+        self.card_at(set_code, collector_number).await
+    }
+
+    /// [`Self::card`] for a checked key (a printing or [`PRODUCT_KEY`]).
+    async fn card_at(
+        &self,
+        set_code: &str,
+        collector_number: &str,
+    ) -> Result<ScryfallCard, LookupError> {
         if let Some(card) = self.cached_card(set_code, collector_number) {
             return Ok(card);
         }
@@ -184,23 +210,81 @@ impl CardLookup {
         set_code: &str,
         collector_number: &str,
     ) -> Result<(Vec<u8>, ImageKind), LookupError> {
-        if !ImageCache::is_safe_key(set_code, collector_number) {
+        if !is_printing(set_code, collector_number) {
             return Err(LookupError::InvalidKey);
         }
+        self.image_at(set_code, collector_number).await
+    }
+
+    /// The image of a card of the stock, whose Cardmarket product id is
+    /// `product` (from the stock, never from a browser). Cardmarket's set codes
+    /// and numbers of tokens differ from Scryfall's, so a printing Scryfall
+    /// does not know by them is looked up by that id.
+    pub async fn stock_image(
+        &self,
+        set_code: &str,
+        collector_number: &str,
+        product: Option<u64>,
+    ) -> Result<(Vec<u8>, ImageKind), LookupError> {
+        let Some(product) = product else {
+            return self.image(set_code, collector_number).await;
+        };
+        let id = product.to_string();
+        if !ImageCache::is_safe_key(PRODUCT_KEY, &id) {
+            return self.image(set_code, collector_number).await;
+        }
+        // Found by its id before: Scryfall did not know the printing then.
+        if let Some(image) = self.cached_image(PRODUCT_KEY, &id).await {
+            return Ok(image);
+        }
+        if self.is_unknown_product(product) {
+            return Err(LookupError::NotFound);
+        }
+        match self.image(set_code, collector_number).await {
+            Err(LookupError::NotFound | LookupError::InvalidKey) => {}
+            found_or_failed => return found_or_failed,
+        }
+        let image = self.image_at(PRODUCT_KEY, &id).await;
+        if image == Err(LookupError::NotFound) {
+            lock(&self.unknown_products).insert(product, Instant::now());
+        }
+        image
+    }
+
+    fn is_unknown_product(&self, product: u64) -> bool {
+        lock(&self.unknown_products)
+            .get(&product)
+            .is_some_and(|asked| asked.elapsed() < PRODUCT_RETRY)
+    }
+
+    async fn cached_image(
+        &self,
+        set_code: &str,
+        collector_number: &str,
+    ) -> Option<(Vec<u8>, ImageKind)> {
         let images = self.images.clone();
         let (set, number) = (set_code.to_string(), collector_number.to_string());
-        let cached = tokio::task::spawn_blocking(move || images.get(&set, &number))
+        let bytes = tokio::task::spawn_blocking(move || images.get(&set, &number))
             .await
             .ok()
-            .flatten();
-        if let Some(bytes) = cached {
-            if let Some(kind) = ImageKind::sniff(&bytes) {
-                return Ok((bytes, kind));
-            }
+            .flatten()?;
+        let kind = ImageKind::sniff(&bytes);
+        if kind.is_none() {
             log::warn!("Cached image of {set_code}/{collector_number} is neither JPEG nor PNG; fetching it again");
         }
+        Some((bytes, kind?))
+    }
 
-        let card = self.card(set_code, collector_number).await?;
+    /// [`Self::image`] for a checked key (a printing or [`PRODUCT_KEY`]).
+    async fn image_at(
+        &self,
+        set_code: &str,
+        collector_number: &str,
+    ) -> Result<(Vec<u8>, ImageKind), LookupError> {
+        if let Some(image) = self.cached_image(set_code, collector_number).await {
+            return Ok(image);
+        }
+        let card = self.card_at(set_code, collector_number).await?;
         let url = card.image_url().ok_or(LookupError::NoImage)?;
         if !(self.allow_image_url)(url) {
             log::warn!("Refusing image URL outside Scryfall's image host: {url}");
@@ -263,6 +347,12 @@ impl CardLookup {
     }
 }
 
+/// Whether set code and number may be looked up as a printing.
+fn is_printing(set_code: &str, collector_number: &str) -> bool {
+    ImageCache::is_safe_key(set_code, collector_number)
+        && !set_code.eq_ignore_ascii_case(PRODUCT_KEY)
+}
+
 fn is_not_found(e: &CoreError) -> bool {
     match e {
         CoreError::ApiResponse { code, .. } => code == "not_found",
@@ -277,4 +367,4 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 #[path = "cards_tests.rs"]
-mod tests;
+pub(crate) mod tests;

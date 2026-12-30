@@ -2,22 +2,27 @@
 //!
 //! Build (`bulk_lot.build`): `GET /api/bulk-lots/options`,
 //! `POST /api/bulk-lots/preview`, `POST /api/bulk-lots/types/load`,
-//! `GET /api/bulk-lots/types/status`, the user's draft
+//! `GET /api/bulk-lots/types/status`, the shared market data for the check of
+//! the Cardmarket price (`POST /api/bulk-lots/market/load`,
+//! `GET /api/bulk-lots/market/status`), the user's draft
 //! (`GET`/`POST`/`DELETE /api/bulk-lots/draft`, `PUT …/draft/picked`,
 //! `POST …/draft/replace`), the history (`GET /api/bulk-lots`,
-//! `GET /api/bulk-lots/{id}/cards`) and card images.
+//! `GET /api/bulk-lots/{id}/cards`) and card images
+//! (`GET /api/bulk-lots/image/{pile}`, only for piles of the stock).
 //! Finish (`bulk_lot.finish`): `POST /api/bulk-lots/finish`,
 //! `GET /api/bulk-lots/{id}/csv`.
 //! Manage (`bulk_lot.manage`): `PUT /api/bulk-lots/{id}/price`,
 //! `POST /api/bulk-lots/{id}/removed`, `POST /api/bulk-lots/{id}/undo`.
 
 use super::bins::{source, SourceInfo};
+use super::movers::{market_status, start_market_load, MarketLoadRequest, MarketStatusView};
 use super::{blocking, Access, Api, ApiJson, CurrentUser};
 use crate::app::AppState;
 use crate::audit::{self, action, Actor};
 use crate::bulk::{
-    self, backup, candidates, data_changed, delete_draft, draft_picks, load_draft, lookups,
-    preview, replace, save_draft, shortfalls, unknown_unlisted_lot, Draft, SpecView, UnlistedLine,
+    self, apply_market, backup, candidates, data_changed, delete_draft, draft_picks, load_draft,
+    lookups, preview, replace, save_draft, shortfalls, unknown_unlisted_lot, Draft, SpecView,
+    UnlistedLine,
 };
 use crate::http::ApiError;
 use crate::inventory_import::latest_version;
@@ -30,8 +35,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::Json;
 use check_stock_core::bulk_lot::{
-    default_lot_name, export_file_name, filler_needed, powertools_csv, Candidate, LotSpec,
-    LotSummary, Preset, CONDITIONS,
+    default_lot_name, export_file_name, filler_needed, lot_cards_label, powertools_csv, Candidate,
+    LotSpec, LotSummary, Preset, CONDITIONS, NO_PURCHASE_LOT,
 };
 use check_stock_core::cache::ImageCache;
 use check_stock_core::inventory_db::{
@@ -39,6 +44,7 @@ use check_stock_core::inventory_db::{
     list_bulk_lots_conn, mark_bulk_lot_removed_conn, record_bulk_lot_in_tx,
     set_bulk_lot_price_conn, BulkLotSummary, MAX_LOT_NAME_CHARS, MAX_LOT_PRICE_EUR,
 };
+use check_stock_core::models::Card;
 use check_stock_core::precon_loader::local_date;
 use chrono::{NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
@@ -53,6 +59,8 @@ pub(super) fn routes(api: Api) -> Api {
         .route("/api/bulk-lots/preview", build, post(preview_lot))
         .route("/api/bulk-lots/types/load", build, post(load_types))
         .route("/api/bulk-lots/types/status", build, get(types_status))
+        .route("/api/bulk-lots/market/load", build, post(load_market))
+        .route("/api/bulk-lots/market/status", build, get(market))
         .route(
             "/api/bulk-lots/draft",
             build,
@@ -62,11 +70,7 @@ pub(super) fn routes(api: Api) -> Api {
         .route("/api/bulk-lots/draft/replace", build, post(replace_pile))
         .route("/api/bulk-lots", build, get(history))
         .route("/api/bulk-lots/{id}/cards", build, get(lot_cards))
-        .route(
-            "/api/bulk-lots/image/{set}/{number}",
-            build,
-            get(super::singles::image),
-        )
+        .route("/api/bulk-lots/image/{pile}", build, get(pile_image))
         .route("/api/bulk-lots/finish", finish, post(finish_lot))
         .route("/api/bulk-lots/{id}/csv", finish, get(lot_csv))
         .route("/api/bulk-lots/{id}/price", manage, put(set_price))
@@ -151,18 +155,98 @@ async fn required_source(state: &AppState) -> Result<Arc<Source>, ApiError> {
     source(state).await?.ok_or_else(no_import)
 }
 
-/// Candidates of the current stock with the cached types.
-async fn current(state: &AppState) -> Result<(Arc<Source>, Arc<Vec<Candidate>>), ApiError> {
+/// The current stock as candidates for a lot, with the cached types and the
+/// current Cardmarket prices.
+struct Current {
+    source: Arc<Source>,
+    candidates: Arc<Vec<Candidate>>,
+    /// Whether the Cardmarket prices are there (see [`apply_market`]).
+    market: bool,
+}
+
+impl Current {
+    /// Whether the check of the Cardmarket price can run for `spec`.
+    fn market_check(&self, spec: &LotSpec) -> MarketCheck {
+        match (spec.max_market_price, self.market) {
+            (None, _) => MarketCheck::Off,
+            (Some(_), true) => MarketCheck::Done,
+            (Some(_), false) => MarketCheck::Missing,
+        }
+    }
+
+    /// Refuses to choose cards by a check that cannot run.
+    fn require_market(&self, spec: &LotSpec) -> Result<(), ApiError> {
+        if self.market_check(spec) == MarketCheck::Missing {
+            return Err(ApiError::conflict(
+                "market_missing",
+                "The check of the Cardmarket price could not run: today's prices are not loaded. Load them first, or build the lot without the check",
+            ));
+        }
+        Ok(())
+    }
+}
+
+async fn current(state: &AppState) -> Result<Current, ApiError> {
     let source = required_source(state).await?;
     let types = state.bulk.clone();
+    let prices = state.market.loaded();
     let for_read = source.clone();
-    let candidates = state
+    let (candidates, market) = state
         .db
         .read(move |conn| {
-            types.with_types(|types| candidates(conn, &for_read, Some(types), today()))
+            let mut candidates =
+                types.with_types(|types| candidates(conn, &for_read, Some(types), today()))?;
+            let market = apply_market(&mut candidates, &for_read, prices.as_deref(), today());
+            Ok((candidates, market))
         })
         .await?;
-    Ok((source, Arc::new(candidates)))
+    Ok(Current {
+        source,
+        candidates: Arc::new(candidates),
+        market,
+    })
+}
+
+async fn market(State(state): State<AppState>) -> Json<MarketStatusView> {
+    Json(market_status(&state))
+}
+
+async fn load_market(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    ApiJson(request): ApiJson<MarketLoadRequest>,
+) -> Result<Response, ApiError> {
+    start_market_load(&state, &user, request.refresh).await
+}
+
+/// The Cardmarket product id of a card of the stock, if it has one.
+fn product_of(card: &Card) -> Option<u64> {
+    card.cardmarket_id.trim().parse().ok()
+}
+
+/// The picture of a pile. Only piles of the stock have one: what Scryfall is
+/// asked for comes from the import, never from the browser.
+async fn pile_image(
+    State(state): State<AppState>,
+    Path(pile): Path<String>,
+) -> Result<Response, ApiError> {
+    let source = required_source(&state).await?;
+    let card = source.pile(&pile).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "That card is not in the stock",
+        )
+    })?;
+    let image = state
+        .cards
+        .stock_image(
+            &card.set_code.trim().to_ascii_lowercase(),
+            card.cn.trim(),
+            product_of(card),
+        )
+        .await;
+    super::singles::image_response(image)
 }
 
 // ── Views ──────────────────────────────────────────────────────────────────
@@ -193,10 +277,12 @@ pub struct LotLine {
 }
 
 fn line(source: &Source, c: &Candidate, copies: i64, hit: bool, picked: bool) -> LotLine {
-    let set = c.set_code.trim().to_ascii_lowercase();
-    let number = c.cn.trim();
+    let pile = source.ids[c.source].clone();
+    let has_image = ImageCache::is_safe_key(c.set_code.trim(), c.cn.trim())
+        || product_of(&source.cards[c.source]).is_some();
     LotLine {
-        pile: source.ids[c.source].clone(),
+        image: has_image.then(|| format!("/api/bulk-lots/image/{pile}")),
+        pile,
         copies,
         hit,
         picked,
@@ -211,8 +297,6 @@ fn line(source: &Source, c: &Candidate, copies: i64, hit: bool, picked: bool) ->
         location: c.location.clone(),
         purchase_lot: c.purchase_lot.clone(),
         age_days: c.age_days,
-        image: ImageCache::is_safe_key(&set, number)
-            .then(|| format!("/api/bulk-lots/image/{set}/{number}")),
     }
 }
 
@@ -231,6 +315,10 @@ pub struct FunnelView {
     pub reserved: i64,
     /// Copies whose card type is not known yet.
     pub types_unknown: i64,
+    /// Copies the check of the Cardmarket price kept only because their price
+    /// is unknown.
+    pub market_unknown: i64,
+    /// Copies that qualify as guaranteed hits (0 when none are asked for).
     pub hit_pool: i64,
     /// The first rule that leaves fewer copies than the lot needs next to its
     /// guaranteed hits; `None` for a full lot.
@@ -291,6 +379,9 @@ pub struct BulkOptions {
     /// Purchase lots the data knows (for unlisted cards and the lot filter),
     /// in lot-number order.
     pub purchase_lots: Vec<String>,
+    /// Copies in stock without a purchase lot; the lot filter offers them as
+    /// `L0`, unlisted cards cannot name it.
+    pub stock_without_lot: i64,
     pub max_unlisted_lines: i64,
     pub max_lot_price: f64,
     pub max_name_chars: i64,
@@ -309,10 +400,18 @@ async fn options(State(state): State<AppState>) -> Result<Json<BulkOptions>, Api
             }
         })
         .collect();
+    let mut stock_without_lot = 0;
     let (source_info, languages) = match source(&state).await? {
         None => (None, Vec::new()),
         Some(_) => {
-            let (source, candidates) = current(&state).await?;
+            let Current {
+                source, candidates, ..
+            } = current(&state).await?;
+            stock_without_lot = candidates
+                .iter()
+                .filter(|c| c.purchase_lot_id() == NO_PURCHASE_LOT)
+                .map(|c| c.available + c.reserved)
+                .sum();
             let mut counts: std::collections::BTreeMap<String, i64> = Default::default();
             for c in candidates.iter() {
                 *counts.entry(c.language.clone()).or_default() += c.available + c.reserved;
@@ -332,6 +431,7 @@ async fn options(State(state): State<AppState>) -> Result<Json<BulkOptions>, Api
     let purchase_lots = state.db.read(known_lots_conn).await?;
     Ok(Json(BulkOptions {
         purchase_lots,
+        stock_without_lot,
         max_unlisted_lines: check_stock_core::inventory_db::MAX_UNLISTED_LINES as i64,
         source: source_info,
         default_spec: SpecView::from(&default),
@@ -350,6 +450,19 @@ pub struct SpecRequest {
     pub spec: SpecView,
 }
 
+/// Whether the optional check of the current Cardmarket price ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum MarketCheck {
+    /// The rules do not ask for it.
+    Off,
+    Done,
+    /// Asked for, but today's prices are not loaded: the preview is without
+    /// it, and no lot can be started with these rules.
+    Missing,
+}
+
 #[derive(Debug, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct BulkPreview {
@@ -361,7 +474,12 @@ pub struct BulkPreview {
     pub funnel: FunnelView,
     pub lines: Vec<LotLine>,
     pub summary: LotSummaryView,
+    /// Suggested name, with the cards the lot really holds.
     pub default_name: String,
+    pub market: MarketCheck,
+    /// Copies in this lot without a known Cardmarket price (0 unless the
+    /// check ran).
+    pub market_unknown: i64,
     /// Printings whose card type still has to be looked up for this spec.
     pub types_needed: i64,
     pub types: JobStatus,
@@ -371,17 +489,25 @@ async fn preview_lot(
     State(state): State<AppState>,
     ApiJson(request): ApiJson<SpecRequest>,
 ) -> Result<Json<BulkPreview>, ApiError> {
-    let spec = spec_of(&request.spec)?;
+    let mut spec = spec_of(&request.spec)?;
     check_unlisted_lots(&state, &spec).await?;
-    let (source, candidates) = current(&state).await?;
+    let current = current(&state).await?;
+    let market = current.market_check(&spec);
+    if market == MarketCheck::Missing {
+        spec.max_market_price = None;
+    }
+    let Current {
+        source, candidates, ..
+    } = current;
     let bulk = state.bulk.clone();
     let view = blocking(move || {
         let needed = bulk.with_types(|t| lookups(&source, &candidates, &spec, t, today()));
         let (funnel, picks, summary) = preview(&candidates, &spec);
+        let unlisted = spec.unlisted_copies() as i64;
         BulkPreview {
             source: SourceInfo::from(source.as_ref()),
             size: spec.stock_size() as i64,
-            unlisted: spec.unlisted_copies() as i64,
+            unlisted,
             funnel: FunnelView {
                 bottleneck: funnel
                     .bottleneck(filler_needed(&spec, &picks))
@@ -396,14 +522,24 @@ async fn preview_lot(
                     .collect(),
                 reserved: funnel.reserved,
                 types_unknown: funnel.types_unknown,
+                market_unknown: funnel.market_unknown,
                 hit_pool: funnel.hit_pool,
             },
             lines: picks
                 .iter()
                 .map(|p| line(&source, &candidates[p.candidate], p.copies, p.hit, false))
                 .collect(),
+            default_name: default_lot_name(&spec, summary.copies + unlisted),
             summary: summary.into(),
-            default_name: default_lot_name(&spec),
+            market,
+            market_unknown: match market {
+                MarketCheck::Done => picks
+                    .iter()
+                    .filter(|p| candidates[p.candidate].market_price.is_none())
+                    .map(|p| p.copies)
+                    .sum(),
+                MarketCheck::Off | MarketCheck::Missing => 0,
+            },
             types_needed: needed.len() as i64,
             types: bulk.status(),
         }
@@ -417,7 +553,9 @@ async fn load_types(
     ApiJson(request): ApiJson<SpecRequest>,
 ) -> Result<(StatusCode, Json<JobStatus>), ApiError> {
     let spec = spec_of(&request.spec)?;
-    let (source, candidates) = current(&state).await?;
+    let Current {
+        source, candidates, ..
+    } = current(&state).await?;
     let bulk = state.bulk.clone();
     let needed = blocking({
         let bulk = bulk.clone();
@@ -443,7 +581,9 @@ async fn types_status(State(state): State<AppState>) -> Json<JobStatus> {
 #[ts(export)]
 pub struct DraftView {
     pub spec: SpecView,
-    pub default_name: String,
+    /// What the cards are called in the suggested name ("Commons"); the page
+    /// puts the number of cards before it, which follows the ticks.
+    pub cards_label: String,
     /// Lines in picking order; a line whose pile is gone is left out and
     /// counted in `gone`.
     pub lines: Vec<LotLine>,
@@ -476,10 +616,10 @@ fn draft_view(
             None => gone += 1,
         }
     }
-    let summary = check_stock_core::bulk_lot::summarize(candidates, &picks, spec.hit_min_price);
+    let summary = check_stock_core::bulk_lot::summarize(candidates, &picks, &spec);
     Ok(DraftView {
         spec: draft.spec.clone(),
-        default_name: default_lot_name(&spec),
+        cards_label: lot_cards_label(&spec),
         lines,
         gone,
         summary: summary.into(),
@@ -495,7 +635,9 @@ async fn get_draft(
     let Some(draft) = state.db.read(move |conn| load_draft(conn, id)).await? else {
         return Ok(Json(None));
     };
-    let (source, candidates) = current(&state).await?;
+    let Current {
+        source, candidates, ..
+    } = current(&state).await?;
     Ok(Json(Some(
         blocking(move || draft_view(&draft, &source, &candidates)).await??,
     )))
@@ -509,7 +651,13 @@ async fn make_draft(
     let spec = spec_of(&request.spec)?;
     check_unlisted_lots(&state, &spec).await?;
     let unlisted_only = spec.stock_size() == 0;
-    let (source, candidates) = current(&state).await?;
+    let current = current(&state).await?;
+    if !unlisted_only {
+        current.require_market(&spec)?;
+    }
+    let Current {
+        source, candidates, ..
+    } = current;
     let (draft, view) = blocking(move || {
         let (_, picks, _) = preview(&candidates, &spec);
         let draft = Draft {
@@ -627,7 +775,7 @@ async fn replace_pile(
         return Err(invalid("invalid_pile", "Not a card of the lot"));
     }
     let id = user.id;
-    let (source, candidates) = current(&state).await?;
+    let current = current(&state).await?;
     // Read and saved in one transaction: a card ticked meanwhile stays ticked.
     let result = state
         .db
@@ -643,9 +791,13 @@ async fn replace_pile(
                 Ok(spec) => spec,
                 Err(e) => return Ok(Err(e)),
             };
-            let added = replace(&mut draft, &request.pile, &source, &candidates, &spec);
+            if let Err(e) = current.require_market(&spec) {
+                return Ok(Err(e));
+            }
+            let (source, candidates) = (&current.source, &current.candidates);
+            let added = replace(&mut draft, &request.pile, source, candidates, &spec);
             draft.updated_at = crate::migrations::now_utc();
-            let view = match draft_view(&draft, &source, &candidates) {
+            let view = match draft_view(&draft, source, candidates) {
                 Ok(view) => view,
                 Err(e) => return Ok(Err(e)),
             };
@@ -770,7 +922,7 @@ async fn finish_lot(
                 return Ok(Err(FinishRefusal::Taken(short.len())));
             }
             let index = bulk::candidate_index(&source, &cands);
-            let lines: Vec<(check_stock_core::models::Card, i64)> = draft
+            let lines: Vec<(Card, i64)> = draft
                 .picks
                 .iter()
                 .filter(|p| p.picked)

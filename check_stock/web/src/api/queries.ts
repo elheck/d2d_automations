@@ -626,7 +626,7 @@ export function useExportRestock() {
 }
 
 /** Each report reaches the shared market data through its own routes (its own permission). */
-export type MarketBase = "/api/movers" | "/api/mispricing" | "/api/repricing/market";
+export type MarketBase = "/api/movers" | "/api/mispricing" | "/api/repricing/market" | "/api/bulk-lots/market";
 
 /** The shared market data: job and what is loaded; polled while it loads. */
 export function useMarketStatus(base: MarketBase) {

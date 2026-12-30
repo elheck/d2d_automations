@@ -3,6 +3,7 @@ import type { FunnelView } from "./FunnelView";
 import type { JobStatus } from "./JobStatus";
 import type { LotLine } from "./LotLine";
 import type { LotSummaryView } from "./LotSummaryView";
+import type { MarketCheck } from "./MarketCheck";
 import type { SourceInfo } from "./SourceInfo";
 
 export type BulkPreview = { source: SourceInfo, 
@@ -13,7 +14,16 @@ size: number,
 /**
  * Copies that were never in the inventory.
  */
-unlisted: number, funnel: FunnelView, lines: Array<LotLine>, summary: LotSummaryView, default_name: string, 
+unlisted: number, funnel: FunnelView, lines: Array<LotLine>, summary: LotSummaryView, 
+/**
+ * Suggested name, with the cards the lot really holds.
+ */
+default_name: string, market: MarketCheck, 
+/**
+ * Copies in this lot without a known Cardmarket price (0 unless the
+ * check ran).
+ */
+market_unknown: number, 
 /**
  * Printings whose card type still has to be looked up for this spec.
  */

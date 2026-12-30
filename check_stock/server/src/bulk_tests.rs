@@ -102,6 +102,26 @@ fn every_rule_is_checked() {
             |v| v.hit_min_price = f64::INFINITY,
             "The hit price must be 0 to 100,000 €",
         ),
+        (
+            |v| v.hit_max_price = Some(v.hit_min_price - 0.01),
+            "The maximum hit price must not be below the minimum",
+        ),
+        (
+            |v| v.hit_max_price = Some(100_000.01),
+            "The maximum hit price must be 0 to 100,000 €",
+        ),
+        (
+            |v| v.hit_max_price = Some(f64::NAN),
+            "The maximum hit price must be 0 to 100,000 €",
+        ),
+        (
+            |v| v.max_market_price = Some(-1.0),
+            "The maximum Cardmarket price must be 0 to 10,000 €",
+        ),
+        (
+            |v| v.max_market_price = Some(f64::INFINITY),
+            "The maximum Cardmarket price must be 0 to 10,000 €",
+        ),
     ];
     for (change, message) in cases {
         let mut v = view();
@@ -116,7 +136,9 @@ fn every_rule_is_checked() {
     ok.foil = FoilKey::Any;
     ok.seed = 7;
     ok.unlisted = vec![unlisted("L13", 50), unlisted("L9", 20)];
-    ok.purchase_lots = vec!["L13".into()];
+    ok.purchase_lots = vec!["L0".into(), "L13".into()];
+    ok.hit_max_price = Some(ok.hit_min_price);
+    ok.max_market_price = Some(1.0);
     let spec = ok.to_spec().unwrap();
     assert_eq!((spec.unlisted_copies(), spec.stock_size()), (70, 30));
     assert_eq!(SpecView::from(&spec), ok);
@@ -148,6 +170,128 @@ fn drafts_saved_before_unlisted_cards_still_load() {
     map.remove("purchase_lots");
     let back: SpecView = serde_json::from_value(old).unwrap();
     assert_eq!(back, view());
+}
+
+#[test]
+fn drafts_saved_before_the_new_price_limits_still_load() {
+    let mut old = serde_json::to_value(view()).unwrap();
+    let map = old.as_object_mut().unwrap();
+    assert!(map.remove("hit_max_price").is_some());
+    assert!(map.remove("max_market_price").is_some());
+    let back: SpecView = serde_json::from_value(old).unwrap();
+    assert_eq!((back.hit_max_price, back.max_market_price), (None, None));
+    assert_eq!(back, view());
+}
+
+fn day() -> NaiveDate {
+    NaiveDate::from_ymd_opt(2026, 11, 16).unwrap()
+}
+
+/// Market data of `day()`, asked for the products `asked`; rows are
+/// `(product, trend, foil trend)`.
+fn market(asked: &[u64], rows: &[(u64, Option<f64>, Option<f64>)]) -> MarketData {
+    let cards = asked
+        .iter()
+        .map(|id| check_stock_core::inventory_db::InStockCard {
+            cardmarket_id: id.to_string(),
+            name: String::new(),
+            set_code: String::new(),
+            cn: String::new(),
+            condition: String::new(),
+            language: String::new(),
+            is_foil: false,
+            rarity: String::new(),
+            quantity: 1,
+            price: 0.1,
+            location: String::new(),
+            effective_date: String::new(),
+        })
+        .collect();
+    let latest = rows
+        .iter()
+        .map(|&(id, trend, trend_foil)| {
+            let row = serde_json::json!({
+                "id_product": id, "price_date": "2026-11-15", "trend": trend,
+                "trend_foil": trend_foil,
+            });
+            (id, serde_json::from_value(row).unwrap())
+        })
+        .collect();
+    MarketData {
+        cards,
+        latest,
+        snapshots: Default::default(),
+        today: day(),
+        loaded_at: Utc::now(),
+        version: 1,
+        products: asked.len(),
+    }
+}
+
+/// A regular card (1), a foil (2) and a foil the tracker has only a regular
+/// price for (3), a card without a row (4) and one without a product id.
+fn priced_stock() -> (Source, Vec<Candidate>) {
+    let card = |id: &str, foil: &str| check_stock_core::models::Card {
+        cardmarket_id: id.to_string(),
+        quantity: "1".to_string(),
+        price: "0.10".to_string(),
+        finish_type: foil.to_string(),
+        location: Some("A-0-0-1-L1-R".to_string()),
+        ..check_stock_core::models::Card::test_default()
+    };
+    let cards = vec![
+        card("1", "Regular"),
+        card("2", "Foil"),
+        card("3", "Foil"),
+        card("4", "Regular"),
+        card("", "Regular"),
+    ];
+    let candidates = build_candidates(&cards, CATEGORY, &HashMap::new(), &[], day());
+    (Source::new(1, 0, "x.csv", "", cards), candidates)
+}
+
+#[test]
+fn foils_get_only_the_foil_price() {
+    let (source, mut candidates) = priced_stock();
+    let data = market(
+        &[1, 2, 3, 4],
+        &[
+            (1, Some(0.3), Some(9.0)),
+            (2, Some(0.3), Some(9.0)),
+            (3, Some(0.3), None),
+        ],
+    );
+    assert!(apply_market(&mut candidates, &source, Some(&data), day()));
+    let prices: Vec<Option<f64>> = candidates.iter().map(|c| c.market_price).collect();
+    assert_eq!(prices, [Some(0.3), Some(9.0), None, None, None]);
+}
+
+#[test]
+fn a_price_of_zero_is_no_price() {
+    let (source, mut candidates) = priced_stock();
+    let data = market(&[1, 2, 3, 4], &[(1, Some(0.0), None)]);
+    assert!(apply_market(&mut candidates, &source, Some(&data), day()));
+    assert_eq!(candidates[0].market_price, None);
+}
+
+/// Old prices, or prices nobody asked for since an import brought new cards,
+/// must not pass for a check.
+#[test]
+fn only_todays_prices_for_the_whole_stock_count() {
+    let (source, mut candidates) = priced_stock();
+    let rows = [(1, Some(0.3), None)];
+    let whole = market(&[1, 2, 3, 4], &rows);
+    let part = market(&[1, 2, 3], &rows);
+    let tomorrow = day().succ_opt().unwrap();
+    assert!(!apply_market(&mut candidates, &source, None, day()));
+    assert!(!apply_market(
+        &mut candidates,
+        &source,
+        Some(&whole),
+        tomorrow
+    ));
+    assert!(!apply_market(&mut candidates, &source, Some(&part), day()));
+    assert!(candidates.iter().all(|c| c.market_price.is_none()));
 }
 
 fn pick(pile: &str, copies: i64, hit: bool, picked: bool) -> DraftPick {

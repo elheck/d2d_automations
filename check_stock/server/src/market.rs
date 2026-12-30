@@ -16,7 +16,7 @@ use check_stock_core::inventory_db::{get_in_stock_cards_conn, InStockCard};
 use check_stock_core::precon_loader::local_date;
 use check_stock_core::price_trends::SnapshotSet;
 use chrono::{DateTime, NaiveDate, Utc};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -46,6 +46,18 @@ pub struct MarketData {
     pub version: u64,
     /// Distinct Cardmarket products asked for.
     pub products: usize,
+}
+
+impl MarketData {
+    /// Whether the prices of all these products were asked for.
+    pub fn covers(&self, products: impl IntoIterator<Item = u64>) -> bool {
+        let asked: HashSet<u64> = self.cards.iter().filter_map(product_id).collect();
+        products.into_iter().all(|id| asked.contains(&id))
+    }
+}
+
+fn product_id(card: &InStockCard) -> Option<u64> {
+    card.cardmarket_id.trim().parse().ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,7 +184,7 @@ impl MarketService {
             let cards = cards.map_err(|e| format!("Reading the stock failed: {e}"))?;
             let ids: Vec<u64> = cards
                 .iter()
-                .filter_map(|c| c.cardmarket_id.trim().parse::<u64>().ok())
+                .filter_map(product_id)
                 .collect::<BTreeSet<u64>>()
                 .into_iter()
                 .collect();

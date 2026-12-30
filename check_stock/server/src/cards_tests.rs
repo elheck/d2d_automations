@@ -410,3 +410,148 @@ async fn a_waiting_lookup_uses_what_the_one_before_fetched() {
     let (a, b) = tokio::join!(cards.card("hou", "120"), cards.card("hou", "120"));
     assert!(a.is_ok() && b.is_ok());
 }
+
+fn not_found() -> ResponseTemplate {
+    ResponseTemplate::new(404).set_body_json(serde_json::json!({
+        "object": "error", "status": 404, "code": "not_found", "details": "No card found"
+    }))
+}
+
+/// Scryfall knows product 368412, but no printing RNA/T12.
+async fn token_server(printing_calls: u64, product_calls: u64) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/cards/rna/T12"))
+        .respond_with(not_found())
+        .expect(printing_calls)
+        .mount(&server)
+        .await;
+    let image = format!("{}/img/token.jpg", server.uri());
+    Mock::given(method("GET"))
+        .and(path("/cards/cardmarket/368412"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(card_json(
+            "trna",
+            "12",
+            Some(image),
+        )))
+        .expect(product_calls)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/img/token.jpg"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(JPEG))
+        .expect(product_calls)
+        .mount(&server)
+        .await;
+    server
+}
+
+/// Regression: Cardmarket's set codes and numbers of tokens are not
+/// Scryfall's, so tokens had no picture.
+#[tokio::test]
+async fn a_card_of_the_stock_is_found_by_its_product_id_and_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = token_server(1, 1).await;
+    let cards = lookup(dir.path(), &server);
+    for _ in 0..2 {
+        let (bytes, kind) = cards.stock_image("rna", "T12", Some(368412)).await.unwrap();
+        assert_eq!((bytes.as_slice(), kind), (JPEG, ImageKind::Jpeg));
+    }
+    // Also after a restart, without Scryfall.
+    let offline = MockServer::start().await;
+    let restarted = lookup(dir.path(), &offline);
+    assert!(restarted
+        .stock_image("rna", "T12", Some(368412))
+        .await
+        .is_ok());
+    assert!(offline.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_number_that_is_no_safe_key_is_looked_up_by_the_product_id_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = token_server(0, 1).await;
+    let cards = lookup(dir.path(), &server);
+    assert!(cards
+        .stock_image("rna", "T 3/8", Some(368412))
+        .await
+        .is_ok());
+    assert_eq!(
+        cards.stock_image("rna", "T 3/8", None).await,
+        Err(LookupError::InvalidKey)
+    );
+}
+
+#[tokio::test]
+async fn a_known_printing_needs_no_product_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    mount_card(&server, "hou", "120", 1).await;
+    Mock::given(method("GET"))
+        .and(path("/img/hou120.jpg"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(JPEG))
+        .mount(&server)
+        .await;
+    let cards = lookup(dir.path(), &server);
+    assert!(cards.stock_image("hou", "120", Some(7)).await.is_ok());
+    let asked = server.received_requests().await.unwrap();
+    assert!(asked
+        .iter()
+        .all(|r| !r.url.path().starts_with("/cards/cardmarket")));
+}
+
+#[tokio::test]
+async fn a_product_scryfall_does_not_know_is_asked_for_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(not_found())
+        .expect(2)
+        .mount(&server)
+        .await;
+    let cards = lookup(dir.path(), &server);
+    for _ in 0..3 {
+        assert_eq!(
+            cards.stock_image("rna", "T12", Some(5)).await,
+            Err(LookupError::NotFound)
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_outage_is_not_taken_for_an_unknown_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let cards = lookup(dir.path(), &server);
+    for _ in 0..2 {
+        assert_eq!(
+            cards.stock_image("rna", "T12", Some(5)).await,
+            Err(LookupError::Unavailable)
+        );
+    }
+}
+
+/// `/cards/cardmarket/{id}` has the form of a set code and a number, which
+/// the browser may send: that must not reach the lookup by product id.
+#[tokio::test]
+async fn a_product_id_cannot_be_asked_for_as_a_printing() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let cards = lookup(dir.path(), &server);
+    for set in ["cardmarket", "Cardmarket"] {
+        assert_eq!(
+            cards.card(set, "368412").await.unwrap_err(),
+            LookupError::InvalidKey
+        );
+        assert_eq!(
+            cards.image(set, "368412").await.unwrap_err(),
+            LookupError::InvalidKey
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}

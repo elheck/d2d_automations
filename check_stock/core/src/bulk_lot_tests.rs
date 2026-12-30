@@ -19,6 +19,7 @@ fn cand(source: usize, name: &str, price: f64, age: Option<i64>) -> Candidate {
         language: "English".to_string(),
         is_foil: false,
         price,
+        market_price: None,
         age_days: age,
         available: 1,
         reserved: 0,
@@ -425,6 +426,82 @@ fn hits_count_towards_the_size_and_the_name_limit() {
     assert_eq!(cands[picks[0].candidate].price, 0.90);
 }
 
+/// Regression: "Closest together" took the hits nearest to the other cards
+/// first, whatever they cost, so 30 hits cost more than twice as much as the
+/// cheapest 30.
+#[test]
+fn hits_are_the_cheapest_in_every_order_and_distance_only_breaks_ties() {
+    let mut cands = vec![
+        in_bin(0, "Bulk A", 10),
+        in_bin(1, "Bulk B", 10),
+        in_bin(2, "Hit next to them", 10),
+        in_bin(3, "Hit far away", 90),
+        in_bin(4, "Hit nearer", 12),
+        in_bin(5, "Hit nearest", 11),
+    ];
+    cands[2].price = 7.00;
+    for hit in &mut cands[3..] {
+        hit.price = 0.60;
+    }
+    cands[3].price = 0.50;
+    for order in LotOrder::ALL {
+        let s = LotSpec {
+            hits: 2,
+            order,
+            ..spec(4)
+        };
+        let picks = build_lot(&cands, &s);
+        let hits: Vec<LotPick> = picks.iter().copied().filter(|p| p.hit).collect();
+        let hits = names(&cands, &hits);
+        assert_eq!(hits[0], "Hit far away", "{order:?}");
+        assert!(!hits.contains(&"Hit next to them".to_string()), "{order:?}");
+        if order == LotOrder::Nearby {
+            assert_eq!(hits[1], "Hit nearest", "equally cheap: the nearer one");
+        }
+    }
+}
+
+/// The limit counts wherever hits are chosen: a new lot, a replacement, the
+/// pool shown and the type lookup.
+#[test]
+fn hits_stay_below_their_maximum_price() {
+    let cands = vec![
+        cand(0, "Bulk", 0.05, Some(300)),
+        cand(1, "Hit", 0.60, Some(300)),
+        cand(2, "Hit at the limit", 2.00, Some(300)),
+        cand(3, "Too good", 2.01, Some(300)),
+    ];
+    let free = LotSpec {
+        hits: 3,
+        hit_min_price: 0.50,
+        ..spec(4)
+    };
+    let limited = LotSpec {
+        hit_max_price: Some(2.00),
+        ..free.clone()
+    };
+    assert_eq!(build_lot(&cands, &free).len(), 4, "no limit by default");
+    let mut picks = build_lot(&cands, &limited);
+    assert_eq!(names(&cands, &picks), ["Hit", "Hit at the limit", "Bulk"]);
+    assert_eq!(funnel(&cands, &free).hit_pool, 3);
+    assert_eq!(funnel(&cands, &limited).hit_pool, 2);
+
+    let gone = picks.remove(0);
+    let excluded = HashSet::from([gone.candidate]);
+    assert!(top_up(&cands, &limited, &picks, &excluded).is_empty());
+    assert_eq!(
+        names(&cands, &top_up(&cands, &free, &picks, &excluded)),
+        ["Too good"]
+    );
+
+    let lands = |s: LotSpec| LotSpec {
+        card_type: CardType::NonBasicLand,
+        ..s
+    };
+    assert_eq!(type_lookups_needed(&cands, &lands(free)), [0, 1, 2, 3]);
+    assert_eq!(type_lookups_needed(&cands, &lands(limited)), [0, 1, 2]);
+}
+
 #[test]
 fn a_short_pool_gives_a_smaller_lot() {
     let cands = vec![cand(0, "A", 0.05, Some(9)), cand(1, "B", 0.05, Some(9))];
@@ -537,6 +614,27 @@ fn a_purchase_lot_filter_takes_stock_from_those_lots_only() {
     assert_eq!(needed, [0, 1, 2]);
 }
 
+/// `L0` marks stock that belongs to no purchase; a location without any lot
+/// part means the same.
+#[test]
+fn the_lot_filter_can_take_stock_without_a_purchase_lot() {
+    let mut cands = vec![
+        cand(0, "Bought", 0.05, Some(100)),
+        cand(1, "No purchase", 0.05, Some(100)),
+        cand(2, "No lot named", 0.05, Some(100)),
+    ];
+    cands[1].purchase_lot = NO_PURCHASE_LOT.to_string();
+    cands[2].purchase_lot = String::new();
+    let s = LotSpec {
+        purchase_lots: BTreeSet::from([NO_PURCHASE_LOT.to_string()]),
+        ..spec(5)
+    };
+    let mut got = names(&cands, &build_lot(&cands, &s));
+    got.sort();
+    assert_eq!(got, ["No lot named", "No purchase"]);
+    assert_eq!(funnel(&cands, &s).steps[1].copies, 2);
+}
+
 #[test]
 fn equally_good_cards_are_drawn_at_random_not_by_name() {
     // Regression: identical age and price fell back to name order, so lots
@@ -594,6 +692,66 @@ fn a_single_full_bin_beats_neighbours() {
         in_bin(5, "F", 30),
     ];
     assert_eq!(bins(&cands, &build_lot(&cands, &nearby(3))), ["A-0-0-30"]);
+}
+
+/// Regression: every seed gathered the lot at the same bins, so "Shuffle
+/// again" changed next to nothing.
+#[test]
+fn a_new_seed_gathers_the_lot_at_another_compact_stretch() {
+    // Three stretches of two or three neighbouring bins, and cards spread
+    // so far apart that they are no alternative.
+    let cands: Vec<Candidate> = [10, 11, 30, 32, 50, 51, 70, 90, 110]
+        .into_iter()
+        .enumerate()
+        .flat_map(|(i, bin)| [2 * i, 2 * i + 1].map(|n| in_bin(n, &format!("Card {n}"), bin)))
+        .collect();
+    let stretch = |seed: u64| {
+        let picks = build_lot(&cands, &LotSpec { seed, ..nearby(4) });
+        assert_eq!(copies(&picks), 4);
+        bins(&cands, &picks)
+    };
+    assert_eq!(stretch(1), ["A-0-0-10", "A-0-0-11"], "the most compact one");
+    assert_eq!(stretch(2), ["A-0-0-50", "A-0-0-51"], "just as compact");
+    assert_eq!(stretch(3), ["A-0-0-30", "A-0-0-32"], "nearly as compact");
+    assert_eq!(stretch(4), stretch(1), "no fourth one: from the start");
+    assert_eq!(stretch(2), stretch(2), "same seed, same lot");
+}
+
+#[test]
+fn without_another_compact_stretch_a_new_seed_keeps_the_best_one() {
+    let mut cands: Vec<Candidate> = (0..8)
+        .map(|i| in_bin(i, &format!("Card {i}"), 10))
+        .collect();
+    cands.extend([in_bin(8, "Far A", 60), in_bin(9, "Far B", 90)]);
+    let lot = |seed| build_lot(&cands, &LotSpec { seed, ..nearby(2) });
+    for seed in 1..6 {
+        assert_eq!(bins(&cands, &lot(seed)), ["A-0-0-10"], "seed {seed}");
+    }
+    assert!(
+        (2..6).any(|seed| lot(seed) != lot(1)),
+        "other cards of the same bin"
+    );
+}
+
+#[test]
+fn after_a_shuffle_a_replacement_comes_from_near_the_lot() {
+    let cands = vec![
+        in_bin(0, "A", 10),
+        in_bin(1, "B", 10),
+        in_bin(2, "Near the first stretch", 11),
+        in_bin(3, "C", 50),
+        in_bin(4, "D", 50),
+        in_bin(5, "Near the second stretch", 52),
+    ];
+    let s = LotSpec {
+        seed: 2,
+        ..nearby(2)
+    };
+    let mut picks = build_lot(&cands, &s);
+    assert_eq!(bins(&cands, &picks), ["A-0-0-50"]);
+    let gone = picks.remove(0);
+    let added = top_up(&cands, &s, &picks, &HashSet::from([gone.candidate]));
+    assert_eq!(names(&cands, &added), ["Near the second stretch"]);
 }
 
 #[test]
@@ -765,6 +923,85 @@ fn top_up_with_an_empty_pool_adds_nothing() {
     let picks = build_lot(&cands, &s);
     let rest: Vec<LotPick> = Vec::new();
     assert!(top_up(&cands, &s, &rest, &HashSet::from([picks[0].candidate])).is_empty());
+}
+
+// ── The current Cardmarket price ─────────────────────────────────────────────
+
+/// Bulk cards of which one got expensive on Cardmarket and one has no price.
+fn with_market_prices() -> Vec<Candidate> {
+    let mut cands = vec![
+        cand(0, "Spiked", 0.05, Some(400)),
+        cand(1, "Cheap", 0.05, Some(300)),
+        cand(2, "No price", 0.05, Some(200)),
+        cand(3, "At the limit", 0.05, Some(100)),
+        cand(4, "Spiked hit", 0.60, Some(300)),
+        cand(5, "Hit", 0.90, Some(300)),
+    ];
+    for (c, price) in cands.iter_mut().zip([
+        Some(4.00),
+        Some(0.10),
+        None,
+        Some(1.00),
+        Some(9.00),
+        Some(0.80),
+    ]) {
+        c.market_price = price;
+    }
+    cands
+}
+
+#[test]
+fn cards_worth_more_on_cardmarket_are_skipped_when_the_check_is_on() {
+    let cands = with_market_prices();
+    let off = LotSpec {
+        hits: 1,
+        ..spec(10)
+    };
+    assert_eq!(
+        names(&cands, &build_lot(&cands, &off)),
+        ["Spiked hit", "Spiked", "Cheap", "No price", "At the limit"],
+        "off by default"
+    );
+    let on = LotSpec {
+        max_market_price: Some(1.00),
+        ..off.clone()
+    };
+    let picks = build_lot(&cands, &on);
+    assert_eq!(
+        names(&cands, &picks),
+        ["Hit", "Cheap", "No price", "At the limit"]
+    );
+
+    // Its own step in the funnel, before the hits and the listed price.
+    let f = funnel(&cands, &on);
+    let step = f
+        .steps
+        .iter()
+        .find(|s| s.label == "Cardmarket price ≤ €1.00")
+        .unwrap();
+    assert_eq!((step.copies, f.market_unknown, f.hit_pool), (4, 1, 1));
+    let f = funnel(&cands, &off);
+    assert_eq!((f.steps.len(), f.market_unknown, f.hit_pool), (6, 0, 2));
+
+    // No type is looked up for a card that cannot go in.
+    let lands = LotSpec {
+        card_type: CardType::NonBasicLand,
+        ..on
+    };
+    assert_eq!(type_lookups_needed(&cands, &lands), [1, 2, 3, 5]);
+}
+
+#[test]
+fn a_replacement_is_checked_against_the_cardmarket_price_too() {
+    let cands = with_market_prices();
+    let on = LotSpec {
+        max_market_price: Some(1.00),
+        ..spec(1)
+    };
+    let gone = build_lot(&cands, &on)[0];
+    assert_eq!(cands[gone.candidate].name, "Cheap");
+    let added = top_up(&cands, &on, &[], &HashSet::from([gone.candidate]));
+    assert_eq!(names(&cands, &added), ["No price"]);
 }
 
 // ── Tokens ───────────────────────────────────────────────────────────────────
@@ -943,7 +1180,7 @@ fn unlisted_copies_join_a_token_lot() {
         ..tokens(71)
     };
     assert_eq!(names(&cands, &build_lot(&cands, &s)), ["Goblin Token"]);
-    assert_eq!(default_lot_name(&s), "71 Tokens");
+    assert_eq!(default_lot_name(&s, 71), "71 Tokens");
 }
 
 // ── Funnel and type lookups ──────────────────────────────────────────────────
@@ -1074,7 +1311,11 @@ fn summary_of_a_lot() {
             hit: false,
         },
     ];
-    let s = summarize(&cands, &picks, 0.50);
+    let mut half = LotSpec {
+        hit_min_price: 0.50,
+        ..spec(4)
+    };
+    let s = summarize(&cands, &picks, &half);
     assert_eq!(s.copies, 4);
     assert!((s.listed_value - 1.0).abs() < 1e-9);
     assert_eq!(s.hits, 1);
@@ -1088,35 +1329,40 @@ fn summary_of_a_lot() {
             ("L10".to_string(), 1)
         ]
     );
+    half.hit_max_price = Some(0.55);
+    assert_eq!(summarize(&cands, &picks, &half).hits, 0);
 }
 
 #[test]
 fn default_names() {
-    assert_eq!(default_lot_name(&spec(100)), "100 Commons");
+    assert_eq!(default_lot_name(&spec(100), 100), "100 Commons");
     let lands = LotSpec {
         card_type: CardType::NonBasicLand,
         rarities: Rarity::ALL.into_iter().collect(),
         ..spec(100)
     };
-    assert_eq!(default_lot_name(&lands), "100 Non-Basic Lands");
+    assert_eq!(default_lot_name(&lands, 100), "100 Non-Basic Lands");
     let mixed = LotSpec {
         rarities: BTreeSet::from([Rarity::Common, Rarity::Uncommon]),
         foil: FoilFilter::FoilOnly,
         ..spec(50)
     };
-    assert_eq!(default_lot_name(&mixed), "50 Cards (Foil)");
+    assert_eq!(default_lot_name(&mixed, 50), "50 Cards (Foil)");
     let creatures = LotSpec {
         card_type: CardType::Creature,
         ..spec(30)
     };
-    assert_eq!(default_lot_name(&creatures), "30 Common Creatures");
+    assert_eq!(default_lot_name(&creatures, 30), "30 Common Creatures");
     // The rarity chips do not apply, so the name leaves them out.
-    assert_eq!(default_lot_name(&tokens(100)), "100 Tokens");
+    assert_eq!(default_lot_name(&tokens(100), 100), "100 Tokens");
     let foils = LotSpec {
         foil: FoilFilter::FoilOnly,
         ..tokens(20)
     };
-    assert_eq!(default_lot_name(&foils), "20 Tokens (Foil)");
+    assert_eq!(default_lot_name(&foils, 20), "20 Tokens (Foil)");
+    assert_eq!(lot_cards_label(&foils), "Tokens (Foil)");
+    // Regression: a lot of one card was called "1000 Uncommons".
+    assert_eq!(default_lot_name(&spec(1000), 1), "1 Commons");
 }
 
 #[test]

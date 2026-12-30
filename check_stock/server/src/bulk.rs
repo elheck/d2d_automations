@@ -22,6 +22,14 @@
 //! (core's `is_token`: Cardmarket's rarity "Token" and "Token" in the name),
 //! no emblems or helper cards. It needs no type lookup.
 //!
+//! Owner-confirmed (2026-12-30): guaranteed hits are the cheapest in every
+//! order and may have a maximum price; an optional check skips cards whose
+//! current Cardmarket price ([`MARKET_PRICE`], foils by the foil price) is
+//! above an amount. Cards without a price stay in and are counted. Without
+//! today's prices for the whole stock ([`apply_market`]) the check has not
+//! run, and nothing is chosen with it: no lot is started and no card
+//! replaced.
+//!
 //! Owner-confirmed (2026-12-09): a lot may also hold copies that were never
 //! in the inventory, as `(purchase lot, copies)` lines in the spec. They count
 //! in the lot size (the stock fills only the rest), share the lot price and
@@ -32,12 +40,14 @@
 
 use crate::import::{prune_backups, unique_backup_path};
 use crate::jobs::{Job, JobStatus};
+use crate::market::MarketData;
 use crate::migrations::format_utc;
 use crate::stock::{Source, CATEGORY};
+use check_stock_core::api::inventory_sync::{PriceField, PriceFields};
 use check_stock_core::bulk_lot::{
     build_candidates, build_lot, funnel, sort_for_picking, summarize, top_up, type_lookups_needed,
     Candidate, CardType, FoilFilter, Funnel, LotOrder, LotPick, LotSpec, LotSummary, Rarity,
-    CONDITIONS, MAX_LOT_SIZE,
+    CONDITIONS, MAX_LOT_SIZE, NO_PURCHASE_LOT,
 };
 use check_stock_core::cache::CardTypeCache;
 use check_stock_core::card_types::{lookup_types_from, LookupOutcome, LookupProgress, Printing};
@@ -60,6 +70,8 @@ pub const KEEP_BULK_BACKUPS: usize = 10;
 pub const BACKUP_KIND: &str = "bulklot";
 /// Days after which a lot still awaiting its import is shown as overdue.
 pub const OVERDUE_DAYS: i64 = 7;
+/// The Cardmarket price that the optional price check looks at.
+pub const MARKET_PRICE: PriceField = PriceField::Trend;
 /// Scryfall's API (the type lookup).
 pub const SCRYFALL_API: &str = "https://api.scryfall.com";
 /// Pauses of the type lookup (Scryfall's rate limits).
@@ -137,7 +149,8 @@ pub struct SpecView {
     /// fills only the rest. (Missing in drafts saved before 2026-12-09.)
     #[serde(default)]
     pub unlisted: Vec<UnlistedLine>,
-    /// Only stock from these purchase lots; empty = any.
+    /// Only stock from these purchase lots; empty = any. `L0` stands for
+    /// stock without a purchase lot.
     #[serde(default)]
     pub purchase_lots: Vec<String>,
     /// Not used for tokens (Cardmarket gives them a rarity of their own).
@@ -151,6 +164,11 @@ pub struct SpecView {
     pub excluded_languages: Vec<String>,
     /// Filler copies cost at most this much each (euros).
     pub max_price: f64,
+    /// Skip cards (hits included) whose current Cardmarket price is above
+    /// this (euros); `null` = no check. (Missing in drafts saved before
+    /// 2026-12-30.)
+    #[serde(default)]
+    pub max_market_price: Option<f64>,
     /// Listed at least this many days.
     pub min_age_days: i64,
     /// Copies per card name (1 = no repeats).
@@ -158,8 +176,14 @@ pub struct SpecView {
     /// Guaranteed copies worth at least `hit_min_price` each.
     pub hits: u32,
     pub hit_min_price: f64,
+    /// Hits cost at most this much each (euros); `null` = no limit. (Missing
+    /// in drafts saved before 2026-12-30.)
+    #[serde(default)]
+    pub hit_max_price: Option<f64>,
     pub order: OrderKey,
-    /// Different seeds draw a different mix among equally good cards.
+    /// Different seeds draw a different mix among equally good cards; in the
+    /// order `nearby`, 1 is the most compact stretch of bins and the next
+    /// seeds move to other compact ones.
     pub seed: u32,
 }
 
@@ -265,10 +289,12 @@ impl From<&LotSpec> for SpecView {
             excluded_conditions: s.excluded_conditions.iter().cloned().collect(),
             excluded_languages: s.excluded_languages.iter().cloned().collect(),
             max_price: s.max_price,
+            max_market_price: s.max_market_price,
             min_age_days: s.min_age_days,
             max_copies_per_name: s.max_copies_per_name,
             hits: u32::try_from(s.hits).unwrap_or(u32::MAX),
             hit_min_price: s.hit_min_price,
+            hit_max_price: s.hit_max_price,
             order: order_key(s.order),
             seed: u32::try_from(s.seed).unwrap_or(u32::MAX),
         }
@@ -304,6 +330,12 @@ impl SpecView {
         if !self.max_price.is_finite() || !(0.0..=10_000.0).contains(&self.max_price) {
             return Err("The price per card must be 0 to 10,000 €");
         }
+        if self
+            .max_market_price
+            .is_some_and(|p| !p.is_finite() || !(0.0..=10_000.0).contains(&p))
+        {
+            return Err("The maximum Cardmarket price must be 0 to 10,000 €");
+        }
         if !(0..=3650).contains(&self.min_age_days) {
             return Err("The time in stock must be 0 to 3,650 days");
         }
@@ -320,7 +352,7 @@ impl SpecView {
         }
         let mut seen = HashSet::new();
         for line in &self.unlisted {
-            if !is_lot_id(&line.lot) || line.lot == "L0" {
+            if !is_lot_id(&line.lot) || line.lot == NO_PURCHASE_LOT {
                 return Err("Unlisted cards need a purchase lot like L13");
             }
             if line.copies == 0 {
@@ -339,6 +371,14 @@ impl SpecView {
         }
         if !self.hit_min_price.is_finite() || !(0.0..=100_000.0).contains(&self.hit_min_price) {
             return Err("The hit price must be 0 to 100,000 €");
+        }
+        if let Some(max) = self.hit_max_price {
+            if !max.is_finite() || !(0.0..=100_000.0).contains(&max) {
+                return Err("The maximum hit price must be 0 to 100,000 €");
+            }
+            if max < self.hit_min_price {
+                return Err("The maximum hit price must not be below the minimum");
+            }
         }
         Ok(LotSpec {
             size,
@@ -362,10 +402,12 @@ impl SpecView {
             excluded_conditions: self.excluded_conditions.iter().cloned().collect(),
             excluded_languages: self.excluded_languages.iter().cloned().collect(),
             max_price: self.max_price,
+            max_market_price: self.max_market_price,
             min_age_days: self.min_age_days,
             max_copies_per_name: self.max_copies_per_name,
             hits: self.hits as usize,
             hit_min_price: self.hit_min_price,
+            hit_max_price: self.hit_max_price,
             order: order(self.order),
             seed: u64::from(self.seed),
         })
@@ -404,6 +446,32 @@ pub fn candidates(
     Ok(candidates)
 }
 
+/// Fills in the candidates' current Cardmarket price ([`MARKET_PRICE`]; foils
+/// by the foil price only). `false`, with no price filled in, unless `market`
+/// is of `today` and was loaded for every product of `source`: then a check
+/// of these prices would let cards through that nobody asked about.
+pub fn apply_market(
+    candidates: &mut [Candidate],
+    source: &Source,
+    market: Option<&MarketData>,
+    today: NaiveDate,
+) -> bool {
+    let product =
+        |c: &Candidate| -> Option<u64> { source.cards[c.source].cardmarket_id.trim().parse().ok() };
+    let Some(market) = market
+        .filter(|m| m.today == today)
+        .filter(|m| m.covers(candidates.iter().filter_map(product)))
+    else {
+        return false;
+    };
+    for c in candidates.iter_mut() {
+        c.market_price = product(c)
+            .and_then(|id| market.latest.get(&id)?.price_for(MARKET_PRICE, c.is_foil))
+            .filter(|p| p.is_finite() && *p > 0.0);
+    }
+    true
+}
+
 /// Printings whose type line the spec needs and nobody has looked up (or
 /// that failed long enough ago to try again).
 pub fn lookups(
@@ -431,7 +499,7 @@ pub fn lookups(
 pub fn preview(candidates: &[Candidate], spec: &LotSpec) -> (Funnel, Vec<LotPick>, LotSummary) {
     let mut picks = build_lot(candidates, spec);
     sort_for_picking(candidates, &mut picks);
-    let summary = summarize(candidates, &picks, spec.hit_min_price);
+    let summary = summarize(candidates, &picks, spec);
     (funnel(candidates, spec), picks, summary)
 }
 
