@@ -8,13 +8,16 @@
 //!
 //! Selection, in order:
 //! 1. **Guaranteed hits** (optional): copies worth at least the hit
-//!    threshold, cheapest first, so the promise costs as little as possible.
-//! 2. **Filler**: copies at or below the price cap, by default the ones listed
-//!    the longest first and then the cheapest — dead stock goes first.
+//!    threshold (and at most the hit limit, if there is one), cheapest first
+//!    in every order, so the promise costs as little as possible.
+//! 2. **Filler**: copies at or below the price cap, in the chosen
+//!    [`LotOrder`].
 //!
 //! Both respect the per-name limit ("no repeats" = one copy per card name,
 //! across printings) and never take more copies than a row has left after
-//! the copies already promised to other lots.
+//! the copies already promised to other lots. Both also respect the optional
+//! limit on the current Cardmarket price ([`LotSpec::max_market_price`]),
+//! which the caller fills in ([`Candidate::market_price`]).
 //!
 //! A lot may also hold copies that were never in the inventory
 //! ([`LotSpec::unlisted`]): those are only counted, and the builder fills the
@@ -33,6 +36,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub const DEFAULT_LOT_SIZE: usize = 100;
 /// Largest lot the builder offers (one picking session).
 pub const MAX_LOT_SIZE: usize = 1000;
+/// Purchase lot id of stock that belongs to no purchase.
+pub const NO_PURCHASE_LOT: &str = "L0";
 
 /// Card rarity as far as lots care: the four booster rarities and the rest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -221,6 +226,7 @@ pub struct LotSpec {
     /// fills only the rest.
     pub unlisted: Vec<UnlistedCopies>,
     /// Only stock from these purchase lots (`L13`); empty = any.
+    /// [`NO_PURCHASE_LOT`] stands for all stock without a purchase lot.
     pub purchase_lots: BTreeSet<String>,
     /// Not used by a card type without [`CardType::uses_rarity`].
     pub rarities: BTreeSet<Rarity>,
@@ -234,6 +240,9 @@ pub struct LotSpec {
     pub excluded_languages: BTreeSet<String>,
     /// Filler copies cost at most this much each, in EUR.
     pub max_price: f64,
+    /// Skip cards whose current Cardmarket price is above this, in EUR;
+    /// `None` = no check. Cards without a known price stay in.
+    pub max_market_price: Option<f64>,
     /// Filler and hits must have been listed at least this many days.
     pub min_age_days: i64,
     /// Copies allowed per card name (1 = no repeats).
@@ -241,9 +250,13 @@ pub struct LotSpec {
     /// Guaranteed copies worth at least `hit_min_price` each.
     pub hits: usize,
     pub hit_min_price: f64,
+    /// Hits cost at most this much each, in EUR; `None` = no limit.
+    pub hit_max_price: Option<f64>,
     pub order: LotOrder,
     /// Seed for the random draw among equally good cards (and for
-    /// [`LotOrder::Random`]); a new seed gives a different mix.
+    /// [`LotOrder::Random`]); a new seed gives a different mix. For
+    /// [`LotOrder::Nearby`], seed 1 gathers the lot at the most compact
+    /// stretch of bins and the next seeds at the next similarly compact ones.
     pub seed: u64,
 }
 
@@ -260,10 +273,12 @@ impl Default for LotSpec {
             excluded_conditions: BTreeSet::new(),
             excluded_languages: BTreeSet::new(),
             max_price: 0.25,
+            max_market_price: None,
             min_age_days: 90,
             max_copies_per_name: 1,
             hits: 0,
             hit_min_price: 0.50,
+            hit_max_price: None,
             order: LotOrder::Nearby,
             seed: 1,
         }
@@ -282,6 +297,12 @@ impl LotSpec {
     /// Copies the stock has to fill: the lot minus its unlisted copies.
     pub fn stock_size(&self) -> usize {
         self.size.saturating_sub(self.unlisted_copies())
+    }
+
+    /// Whether a card listed at `price` counts as a hit.
+    fn is_hit_price(&self, price: f64) -> bool {
+        price + 1e-9 >= self.hit_min_price
+            && self.hit_max_price.is_none_or(|max| price <= max + 1e-9)
     }
 }
 
@@ -372,6 +393,8 @@ pub struct Candidate {
     pub is_foil: bool,
     /// Listed unit price, in EUR.
     pub price: f64,
+    /// Current Cardmarket price of this finish, in EUR; `None` when unknown.
+    pub market_price: Option<f64>,
     /// Days since listing (or first import); `None` when unknown.
     pub age_days: Option<i64>,
     /// Copies free for a new lot.
@@ -386,6 +409,15 @@ pub struct Candidate {
 }
 
 impl Candidate {
+    /// Purchase lot id, [`NO_PURCHASE_LOT`] also for a location without one.
+    pub fn purchase_lot_id(&self) -> &str {
+        if self.purchase_lot.is_empty() {
+            NO_PURCHASE_LOT
+        } else {
+            &self.purchase_lot
+        }
+    }
+
     /// Basic land, by name or — when known — by type line.
     pub fn is_basic_land(&self) -> bool {
         is_basic_land_name(&self.name)
@@ -498,6 +530,7 @@ pub fn build_candidates(
                 language: card.language.trim().to_string(),
                 is_foil: card.is_foil_card(),
                 price,
+                market_price: None,
                 age_days: listed.map(|d| (today - d).num_days().max(0)),
                 available: quantity,
                 reserved: 0,
@@ -569,10 +602,19 @@ fn passes_age(c: &Candidate, spec: &LotSpec) -> bool {
 }
 
 fn passes_lot(c: &Candidate, spec: &LotSpec) -> bool {
-    spec.purchase_lots.is_empty() || spec.purchase_lots.contains(&c.purchase_lot)
+    spec.purchase_lots.is_empty() || spec.purchase_lots.contains(c.purchase_lot_id())
 }
 
-/// Every filter except price.
+/// The optional limit on the current Cardmarket price; a card without a known
+/// price passes.
+fn passes_market(c: &Candidate, spec: &LotSpec) -> bool {
+    match (spec.max_market_price, c.market_price) {
+        (Some(max), Some(price)) => price <= max + 1e-9,
+        _ => true,
+    }
+}
+
+/// Every filter except the listed price.
 fn base_match(c: &Candidate, spec: &LotSpec) -> bool {
     c.available > 0
         && passes_lot(c, spec)
@@ -580,6 +622,7 @@ fn base_match(c: &Candidate, spec: &LotSpec) -> bool {
         && passes_type(c, spec)
         && passes_finish(c, spec)
         && passes_age(c, spec)
+        && passes_market(c, spec)
 }
 
 fn is_filler(c: &Candidate, spec: &LotSpec) -> bool {
@@ -587,7 +630,7 @@ fn is_filler(c: &Candidate, spec: &LotSpec) -> bool {
 }
 
 fn is_hit(c: &Candidate, spec: &LotSpec) -> bool {
-    base_match(c, spec) && c.price + 1e-9 >= spec.hit_min_price
+    base_match(c, spec) && spec.is_hit_price(c.price)
 }
 
 /// Candidates whose type line the current filters need but nobody has
@@ -612,8 +655,9 @@ pub fn type_lookups_needed(candidates: &[Candidate], spec: &LotSpec) -> Vec<usiz
                 && !(spec.exclude_basic_lands && is_basic_land_name(&c.name))
                 && passes_finish(c, spec)
                 && passes_age(c, spec)
+                && passes_market(c, spec)
                 && (c.price <= spec.max_price + 1e-9
-                    || (spec.hits > 0 && c.price + 1e-9 >= spec.hit_min_price))
+                    || (spec.hits > 0 && spec.is_hit_price(c.price)))
         })
         .filter_map(|(i, c)| {
             let key = (c.set_code.trim().to_lowercase(), c.cn.trim().to_string());
@@ -640,6 +684,9 @@ pub struct Funnel {
     pub reserved: i64,
     /// Copies of the requested rarity whose type line is still unknown.
     pub types_unknown: i64,
+    /// Copies the check of the Cardmarket price kept only because their price
+    /// is unknown.
+    pub market_unknown: i64,
     /// Copies eligible as guaranteed hits.
     pub hit_pool: i64,
 }
@@ -756,16 +803,31 @@ pub fn funnel(candidates: &[Candidate], spec: &LotSpec) -> Funnel {
     if spec.min_age_days > 0 {
         push(format!("Listed ≥ {} days", spec.min_age_days), &aged);
     }
+
+    let checked: Vec<&Candidate> = aged
+        .into_iter()
+        .filter(|c| passes_market(c, spec))
+        .collect();
+    let mut market_unknown = 0;
+    if let Some(max) = spec.max_market_price {
+        push(format!("Cardmarket price ≤ €{max:.2}"), &checked);
+        market_unknown = checked
+            .iter()
+            .filter(|c| c.market_price.is_none())
+            .map(|c| c.available)
+            .sum();
+    }
     let hit_pool = if spec.hits > 0 {
-        aged.iter()
-            .filter(|c| c.price + 1e-9 >= spec.hit_min_price)
+        checked
+            .iter()
+            .filter(|c| spec.is_hit_price(c.price))
             .map(|c| c.available)
             .sum()
     } else {
         0
     };
 
-    let cheap: Vec<&Candidate> = aged
+    let cheap: Vec<&Candidate> = checked
         .into_iter()
         .filter(|c| c.price <= spec.max_price + 1e-9)
         .collect();
@@ -789,6 +851,7 @@ pub fn funnel(candidates: &[Candidate], spec: &LotSpec) -> Funnel {
         steps,
         reserved: candidates.iter().map(|c| c.reserved).sum(),
         types_unknown,
+        market_unknown,
         hit_pool,
     }
 }
@@ -875,15 +938,15 @@ pub fn top_up(
     };
 
     // "Closest together": every candidate's walking distance to where the lot
-    // is gathered — the existing picks' bins when topping up, else the most
-    // compact stretch of bins that can fill the lot on its own.
+    // is gathered — the existing picks' bins when topping up, else a compact
+    // stretch of bins that can fill the lot on its own.
     let distance = (spec.order == LotOrder::Nearby).then(|| {
         let anchors: Vec<String> = if existing.is_empty() {
             let filler: Vec<usize> = (0..candidates.len())
                 .filter(|i| !excluded.contains(i) && is_filler(&candidates[*i], spec))
                 .collect();
             let need = (size - (spec.hits as i64).min(size)).max(1);
-            best_window(candidates, &filler, need, limit)
+            compact_window(candidates, &filler, need, limit, spec.seed)
         } else {
             let bins: BTreeSet<String> = existing
                 .iter()
@@ -906,8 +969,9 @@ pub fn top_up(
     added
 }
 
-/// Hit candidates: cheapest first (keeps the promise as cheap as possible),
-/// then longest in stock — or, for a lot gathered by location, nearest first.
+/// Hit candidates: cheapest first in every order (keeps the promise as cheap
+/// as possible), then nearest for a lot gathered by location, then longest in
+/// stock.
 fn hit_pool(
     candidates: &[Candidate],
     spec: &LotSpec,
@@ -919,8 +983,9 @@ fn hit_pool(
         .collect();
     pool.sort_by(|&i, &j| {
         let (a, b) = (&candidates[i], &candidates[j]);
-        let near = distance.map_or(Ordering::Equal, |d| d[i].cmp(&d[j]));
-        near.then_with(|| a.price.total_cmp(&b.price))
+        a.price
+            .total_cmp(&b.price)
+            .then_with(|| distance.map_or(Ordering::Equal, |d| d[i].cmp(&d[j])))
             .then_with(|| older_first(a, b))
             .then_with(|| random_tie(spec.seed, a, b))
     });
@@ -1023,11 +1088,41 @@ fn distances_to(candidates: &[Candidate], anchors: &[String]) -> Vec<i64> {
         .collect()
 }
 
-/// The most compact run of neighbouring bins (in shelf order) whose cards in
-/// `pool` can fill `need` copies on their own, honouring the per-name limit:
-/// the shortest walk from its first to its last bin, then the fewest bins.
-/// Returns its bins, or every bin when even all of them fall short.
-fn best_window(candidates: &[Candidate], pool: &[usize], need: i64, limit: i64) -> Vec<String> {
+/// A run of neighbouring bins (in shelf order) that can fill the lot; bins are
+/// numbered in shelf order. Ordered by compactness: the shortest walk from its
+/// first to its last bin, then the fewest bins, then shelf order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Window {
+    span: i64,
+    bins: usize,
+    first: usize,
+    last: usize,
+}
+
+impl Window {
+    /// Whether this one is about as quick to pick as `best`: at most twice the
+    /// walk and the bins, with a little room when `best` is a single bin.
+    fn is_similar_to(self, best: Window) -> bool {
+        self.span <= 2 * best.span + 2 && self.bins <= 2 * best.bins + 1
+    }
+
+    fn overlaps(self, other: Window) -> bool {
+        self.first <= other.last && other.first <= self.last
+    }
+}
+
+/// The bins of a compact stretch whose cards in `pool` can fill `need` copies
+/// on their own, honouring the per-name limit: seed 1 gives the most compact
+/// one, each next seed the next similarly compact one that shares no bin with
+/// those before it, and then from the start again. Every bin when even all of
+/// them fall short.
+fn compact_window(
+    candidates: &[Candidate],
+    pool: &[usize],
+    need: i64,
+    limit: i64,
+    seed: u64,
+) -> Vec<String> {
     let mut by_bin: HashMap<String, Vec<usize>> = HashMap::new();
     for &i in pool {
         if let Some(bin) = bin_of(&candidates[i]) {
@@ -1037,10 +1132,43 @@ fn best_window(candidates: &[Candidate], pool: &[usize], need: i64, limit: i64) 
     let mut bins: Vec<(String, Vec<usize>)> = by_bin.into_iter().collect();
     bins.sort_by_cached_key(|(bin, _)| location_sort_key(bin));
 
+    let mut windows = filling_windows(candidates, &bins, need, limit);
+    windows.sort();
+    let mut stretches: Vec<Window> = Vec::new();
+    for window in windows {
+        if stretches
+            .first()
+            .is_some_and(|best| !window.is_similar_to(*best))
+        {
+            continue;
+        }
+        if !stretches.iter().any(|s| s.overlaps(window)) {
+            stretches.push(window);
+        }
+    }
+    if stretches.is_empty() {
+        return bins.into_iter().map(|(b, _)| b).collect();
+    }
+    let turn = seed.saturating_sub(1) % stretches.len() as u64;
+    let chosen = stretches[turn as usize];
+    bins[chosen.first..=chosen.last]
+        .iter()
+        .map(|(b, _)| b.clone())
+        .collect()
+}
+
+/// The runs of `bins` that hold `need` usable copies, among them the shortest
+/// one for every last bin.
+fn filling_windows(
+    candidates: &[Candidate],
+    bins: &[(String, Vec<usize>)],
+    need: i64,
+    limit: i64,
+) -> Vec<Window> {
     // Usable copies in the window = Σ per name of min(copies, limit).
     let mut per_name: HashMap<&str, i64> = HashMap::new();
     let mut usable = 0;
-    let mut best: Option<(i64, usize, usize, usize)> = None;
+    let mut windows = Vec::new();
     let mut lo = 0;
     for hi in 0..bins.len() {
         for &i in &bins[hi].1 {
@@ -1054,10 +1182,12 @@ fn best_window(candidates: &[Candidate], pool: &[usize], need: i64, limit: i64) 
             }
         }
         while usable >= need && lo <= hi {
-            let window = (bin_distance(&bins[lo].0, &bins[hi].0), hi - lo + 1, lo, hi);
-            if best.is_none_or(|b| (window.0, window.1) < (b.0, b.1)) {
-                best = Some(window);
-            }
+            windows.push(Window {
+                span: bin_distance(&bins[lo].0, &bins[hi].0),
+                bins: hi - lo + 1,
+                first: lo,
+                last: hi,
+            });
             for &i in &bins[lo].1 {
                 let c = &candidates[i];
                 let n = per_name.entry(c.name_key.as_str()).or_insert(0);
@@ -1071,10 +1201,7 @@ fn best_window(candidates: &[Candidate], pool: &[usize], need: i64, limit: i64) 
             lo += 1;
         }
     }
-    match best {
-        Some((_, _, lo, hi)) => bins[lo..=hi].iter().map(|(b, _)| b.clone()).collect(),
-        None => bins.into_iter().map(|(b, _)| b).collect(),
-    }
+    windows
 }
 
 /// Fisher–Yates with SplitMix64: the same seed always gives the same lot, so
@@ -1096,7 +1223,7 @@ pub struct LotSummary {
     pub copies: i64,
     /// What the copies are listed at as singles — the value given away.
     pub listed_value: f64,
-    /// Copies worth at least the hit threshold.
+    /// Copies whose price counts as a hit.
     pub hits: i64,
     pub distinct_names: usize,
     pub oldest_days: Option<i64>,
@@ -1108,7 +1235,7 @@ pub struct LotSummary {
 pub fn summarize<'a>(
     candidates: &[Candidate],
     picks: impl IntoIterator<Item = &'a LotPick>,
-    hit_min_price: f64,
+    spec: &LotSpec,
 ) -> LotSummary {
     let mut s = LotSummary::default();
     let mut names = HashSet::new();
@@ -1119,7 +1246,7 @@ pub fn summarize<'a>(
         };
         s.copies += p.copies;
         s.listed_value += c.price * p.copies as f64;
-        if c.price + 1e-9 >= hit_min_price {
+        if spec.is_hit_price(c.price) {
             s.hits += p.copies;
         }
         names.insert(c.name_key.as_str());
@@ -1135,9 +1262,9 @@ pub fn summarize<'a>(
     s
 }
 
-/// Suggested lot name, e.g. "100 Commons", "100 Non-Basic Lands" or
-/// "100 Tokens".
-pub fn default_lot_name(spec: &LotSpec) -> String {
+/// What the cards of a lot are called in its name: "Commons", "Non-Basic
+/// Lands", "Tokens (Foil)".
+pub fn lot_cards_label(spec: &LotSpec) -> String {
     let single = |r: Rarity| {
         spec.card_type.uses_rarity() && spec.rarities.len() == 1 && spec.rarities.contains(&r)
     };
@@ -1146,16 +1273,22 @@ pub fn default_lot_name(spec: &LotSpec) -> String {
         .copied()
         .find(|r| single(*r))
         .map(|r| r.label());
-    let mut name = match (spec.card_type, rarity) {
-        (CardType::Any, Some(r)) => format!("{} {r}s", spec.size),
-        (CardType::Any, None) => format!("{} Cards", spec.size),
-        (t, Some(r)) => format!("{} {r} {}", spec.size, title_case(t.label())),
-        (t, None) => format!("{} {}", spec.size, title_case(t.label())),
+    let mut label = match (spec.card_type, rarity) {
+        (CardType::Any, Some(r)) => format!("{r}s"),
+        (CardType::Any, None) => "Cards".to_string(),
+        (t, Some(r)) => format!("{r} {}", title_case(t.label())),
+        (t, None) => title_case(t.label()),
     };
     if spec.foil == FoilFilter::FoilOnly {
-        name.push_str(" (Foil)");
+        label.push_str(" (Foil)");
     }
-    name
+    label
+}
+
+/// Suggested name of a lot that holds `copies` cards, unlisted ones included
+/// (not the size asked for: the stock may not fill it): "100 Commons".
+pub fn default_lot_name(spec: &LotSpec, copies: i64) -> String {
+    format!("{copies} {}", lot_cards_label(spec))
 }
 
 fn title_case(s: &str) -> String {

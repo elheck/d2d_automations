@@ -3,7 +3,12 @@ import type { LotLine } from "./LotLine";
 import type { LotSummaryView } from "./LotSummaryView";
 import type { SpecView } from "./SpecView";
 
-export type DraftView = { spec: SpecView, default_name: string, 
+export type DraftView = { spec: SpecView, 
+/**
+ * What the cards are called in the suggested name ("Commons"); the page
+ * puts the number of cards before it, which follows the ticks.
+ */
+cards_label: string, 
 /**
  * Lines in picking order; a line whose pile is gone is left out and
  * counted in `gone`.

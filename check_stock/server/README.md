@@ -150,11 +150,12 @@ standard input; passwords are never command-line arguments.
 | `POST /api/stock-checker/update-csv` | Stock Checker | `{items}`: stock-update CSV with negative quantities from the current stock (refused when a pile is gone or too small) |
 | `GET` / `POST` / `DELETE /api/picking`, `PUT /api/picking/picked`, `GET /api/picking/image/{set}/{number}` | Stock Checker | the user's picking list (shelf order, `outdated` after an import or discard), ticks, card images |
 | `PUT /api/lot-costs/{lot}` | Edit lot costs | `{cost, expected}`: records (`null` removes) a purchase lot's cost; refused (409 `changed`) when it is no longer the cost the page showed; only lots the data knows (404), 0–1,000,000 € |
-| `GET /api/bulk-lots/options` | Build bulk lots | default rules, presets, conditions, the stock's languages, the purchase lots the data knows, limits |
-| `POST /api/bulk-lots/preview` | Build bulk lots | `{spec}` → the lot the rules give now: lines (piles), summary, funnel with the limiting rule, card types still to look up. `spec.unlisted` (`[{lot, copies}]`, ≤ 20 known purchase lots, counted in `size`) are cards never in the inventory: the stock fills only the rest (`size` in the answer); `spec.purchase_lots` takes stock from those lots only; `spec.card_type` `token` takes only real tokens and ignores `spec.rarities` |
+| `GET /api/bulk-lots/options` | Build bulk lots | default rules, presets, conditions, the stock's languages, the purchase lots the data knows, the copies in stock without one (`stock_without_lot`), limits |
+| `POST /api/bulk-lots/preview` | Build bulk lots | `{spec}` → the lot the rules give now: lines (piles), summary, funnel with the limiting rule, card types still to look up. `spec.unlisted` (`[{lot, copies}]`, ≤ 20 known purchase lots, counted in `size`) are cards never in the inventory: the stock fills only the rest (`size` in the answer); `spec.purchase_lots` takes stock from those lots only (`L0` = stock without a purchase lot); `spec.card_type` `token` takes only real tokens and ignores `spec.rarities`; `spec.hit_max_price` caps the guaranteed hits (`null` = no limit); `spec.max_market_price` leaves out cards with a higher current Cardmarket price (`null` = no check). `market` says whether that check ran (`off`, `done`, `missing`: the preview is then without it), `market_unknown` how many copies in the lot have no price; `default_name` counts the cards the lot really holds |
+| `POST /api/bulk-lots/market/load`, `GET /api/bulk-lots/market/status` | Build bulk lots | the shared market data for the Cardmarket check (same job and answers as `/api/movers/load` and `/api/movers/status`) |
 | `POST /api/bulk-lots/types/load`, `GET /api/bulk-lots/types/status` | Build bulk lots | looks the needed card types up on Scryfall (cards of the stock only; batches of 75, 600 ms apart; shared job, cached in the data folder) |
-| `GET` / `POST` / `DELETE /api/bulk-lots/draft`, `PUT …/draft/picked`, `POST …/draft/replace` | Build bulk lots | the user's lot in progress (rules, piles, picked ticks; `free` per line shows copies another lot or a discard took); "Replace" swaps a pile for the next matching one (one line per pile; a pile already in the lot gives more copies only when nothing else fits, and is then no longer ticked) |
-| `GET /api/bulk-lots`, `GET /api/bulk-lots/{id}/cards`, `GET /api/bulk-lots/image/{set}/{number}` | Build bulk lots | recorded lots (stock and unlisted copies; price and listed value only with Finish or Manage), their cards and unlisted copies, card images |
+| `GET` / `POST` / `DELETE /api/bulk-lots/draft`, `PUT …/draft/picked`, `POST …/draft/replace` | Build bulk lots | the user's lot in progress (rules, piles, picked ticks; `free` per line shows copies another lot or a discard took); "Replace" swaps a pile for the next matching one (one line per pile; a pile already in the lot gives more copies only when nothing else fits, and is then no longer ticked). Starting a lot and "Replace" answer 409 `market_missing` when the rules check the Cardmarket price and today's prices are not loaded for the whole stock |
+| `GET /api/bulk-lots`, `GET /api/bulk-lots/{id}/cards`, `GET /api/bulk-lots/image/{pile}` | Build bulk lots | recorded lots (stock and unlisted copies; price and listed value only with Finish or Manage), their cards and unlisted copies, card images (piles of the stock only) |
 | `POST /api/bulk-lots/finish` | Finish bulk lots | `{name, price}`: re-checks that every picked copy is still free (409 `taken`) and that the unlisted cards' purchase lots are known, takes a backup, records the lot (revenue over all copies, reserved stock copies, unlisted copies) with its kept CSV (only with stock copies) and an audit entry |
 | `GET /api/bulk-lots/{id}/csv` | Finish bulk lots | the lot's TCG Powertools CSV (negative quantities, exact values) |
 | `PUT /api/bulk-lots/{id}/price`, `POST /api/bulk-lots/{id}/removed`, `POST /api/bulk-lots/{id}/undo` | Manage bulk lots | price correction (`expected` checked), removal declared done, undo (`confirm_removed` = copies an import already took out, when there are any); backups before removal and undo |
@@ -342,6 +343,11 @@ files are out of date.
   types from Scryfall for cards of the stock only, cached in the data folder.
   Tokens-only lots (owner-confirmed 2026-12-30) hold real tokens only:
   Cardmarket's rarity "Token" and "Token" in the name, without a lookup.
+  Price limits (owner-confirmed 2026-12-30): guaranteed hits are the cheapest
+  in every order, optionally capped; the optional check of the current
+  Cardmarket price (`apply_market`: trend, foils only by the foil trend)
+  covers hits and replacements, keeps and counts cards without a price, and
+  never counts as done without today's prices for every product in stock.
   Unlisted cards (owner-confirmed 2026-12-09): `(purchase lot, copies)`
   lines in the rules, only for purchase lots the data knows (stock or a
   cost), stored in core's `bulk_lot_unlisted`; they share the lot price and
@@ -438,7 +444,10 @@ files are out of date.
   and served. API requests to Scryfall are spaced 100 ms apart for the whole
   server. Unknown printings are not cached, so made-up input cannot fill the
   disk; a Scryfall or inventory_sync failure never shows their answer to the
-  client.
+  client. Bulk-lot pictures not found by set and number (tokens) are looked
+  up by Cardmarket product id; the id always comes from the stock, never from
+  the browser, and an unknown one is asked for again only after 24 hours or
+  a restart.
 - **Import:** the desktop file is opened read-only; the copy is taken with
   SQLite's backup API, integrity-checked, migrated, and only then put in
   place. A damaged or foreign file never becomes the server database.

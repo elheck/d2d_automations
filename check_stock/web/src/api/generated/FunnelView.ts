@@ -9,7 +9,16 @@ reserved: number,
 /**
  * Copies whose card type is not known yet.
  */
-types_unknown: number, hit_pool: number, 
+types_unknown: number, 
+/**
+ * Copies the check of the Cardmarket price kept only because their price
+ * is unknown.
+ */
+market_unknown: number, 
+/**
+ * Copies that qualify as guaranteed hits (0 when none are asked for).
+ */
+hit_pool: number, 
 /**
  * The first rule that leaves fewer copies than the lot needs next to its
  * guaranteed hits; `None` for a full lot.

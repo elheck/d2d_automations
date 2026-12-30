@@ -95,6 +95,11 @@ advisory is no longer reported (remove it then). Rules and tests in
   are on the server. Changes to a bulk lot in progress are sent one after the
   other, and a refresh already on its way never overwrites a newer list. Finishing a bulk lot downloads its CSV right away; it can
   be downloaded again from the history.
+- **Bulk-lot rules** and a typed lot name live in the page, not in its tabs:
+  they stay while the page is open and are not saved. The number fields use
+  the server's limits (`LIMITS` in `bulkLots.ts`), so an empty or wrong
+  number is marked and never sent. The Cardmarket check shows the shared
+  market-data panel while it is on.
 - **Repricing**: an editor's changes are saved as their draft while they
   type (`useAutoSave`, `keepalive` on leaving) and published only on
   request; the table always comes from the server (paged, sorted and

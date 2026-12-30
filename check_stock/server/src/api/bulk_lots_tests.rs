@@ -192,6 +192,8 @@ async fn options_and_preview_follow_the_rules() {
     .await;
     assert_eq!(big["summary"]["copies"], 6);
     assert!(big["funnel"]["bottleneck"].is_string());
+    // Regression: the name said 50, the cards asked for.
+    assert_eq!(big["default_name"], "6 Commons");
 
     for bad in [
         json!({ "spec": spec(0) }),
@@ -1234,7 +1236,7 @@ async fn a_lot_of_only_tokens_is_built_replaced_and_finished() {
     .await;
     assert_eq!(all["summary"]["copies"], 4, "four real tokens: {all}");
     assert_eq!(all["types_needed"], 0);
-    assert_eq!(all["default_name"], "10 Tokens");
+    assert_eq!(all["default_name"], "4 Tokens");
     assert_eq!(all["funnel"]["bottleneck"], "Tokens");
 
     // 3 tokens from the stock and 2 that were never listed.
@@ -1295,4 +1297,397 @@ async fn a_lot_of_only_tokens_is_built_replaced_and_finished() {
     let csv = csv.as_str().unwrap();
     assert_eq!(csv.lines().count(), 4, "header + 3 tokens: {csv}");
     assert!(csv.lines().skip(1).all(|l| l.contains("Token")), "{csv}");
+}
+
+async fn preview(router: &Router, cookie: &str, spec: &Value) -> Value {
+    let (status, body) = call(
+        router,
+        cookie,
+        Method::POST,
+        "/api/bulk-lots/preview",
+        Some(json!({ "spec": spec })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+/// The stock of [`stocked`] with changed rows (each `(from, to)` once).
+async fn stocked_with(changes: &[(&str, &str)]) -> TestApp {
+    let mut csv = export();
+    for (from, to) in changes {
+        assert_eq!(csv.matches(from).count(), 1, "{from}");
+        csv = csv.replace(from, to);
+    }
+    let app = TestApp::new();
+    app.state
+        .db
+        .write(move |conn| {
+            let cards = parse_csv(csv.as_bytes(), 100).unwrap();
+            sync_inventory_on_conn(conn, &cards, DEFAULT_CATEGORY, "2025-01-01")?;
+            Ok(keep_file(conn, &csv))
+        })
+        .await
+        .unwrap();
+    app
+}
+
+fn line_names(view: &Value) -> Vec<String> {
+    let mut names: Vec<String> = view["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["name"].as_str().unwrap().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn hits_are_the_cheapest_and_stay_below_their_maximum() {
+    // Common 1 lies next to the others but is the dearest hit.
+    let app = stocked_with(&[
+        ("Regular,0.10,,A-0-0-1-", "Regular,7.00,,A-0-0-1-"),
+        ("Regular,0.10,,A-0-0-6-", "Regular,0.60,,A-0-0-6-"),
+    ])
+    .await;
+    let (router, cookie) = user(&app, "builder", &["bulk_lot.build"]).await;
+    let mut hits = spec(3);
+    hits["hits"] = json!(1);
+    let one = preview(&router, &cookie, &hits).await;
+    let hit_names = |view: &Value| -> Vec<Value> {
+        view["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|l| l["hit"] == true)
+            .map(|l| l["name"].clone())
+            .collect()
+    };
+    assert_eq!(hit_names(&one), ["Common 6"]);
+    assert_eq!(one["funnel"]["hit_pool"], 4, "two copies of each");
+
+    hits["hits"] = json!(2);
+    assert_eq!(hit_names(&preview(&router, &cookie, &hits).await).len(), 2);
+    hits["hit_max_price"] = json!(1.0);
+    let limited = preview(&router, &cookie, &hits).await;
+    assert_eq!(hit_names(&limited), ["Common 6"]);
+    assert_eq!(limited["funnel"]["hit_pool"], 2);
+
+    hits["hit_max_price"] = json!(0.4);
+    let (status, body) = call(
+        &router,
+        &cookie,
+        Method::POST,
+        "/api/bulk-lots/preview",
+        Some(json!({ "spec": hits })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        body["error"]["message"],
+        "The maximum hit price must not be below the minimum"
+    );
+}
+
+#[tokio::test]
+async fn suggested_names_count_the_cards_the_lot_holds() {
+    let app = stocked().await;
+    know_l13(&app).await;
+    let (router, cookie) = user(&app, "seller", &ALL).await;
+    let spec = mixed_spec(60, &[("L13", 20)], &[]);
+    let short = preview(&router, &cookie, &spec).await;
+    assert_eq!(short["default_name"], "26 Commons", "6 found, 20 unlisted");
+    let (_, made) = call(
+        &router,
+        &cookie,
+        Method::POST,
+        "/api/bulk-lots/draft",
+        Some(json!({ "spec": spec })),
+    )
+    .await;
+    assert_eq!(made["cards_label"], "Commons");
+}
+
+#[tokio::test]
+async fn stock_without_a_purchase_lot_is_offered_and_filtered() {
+    let app = stocked().await;
+    let (router, cookie) = user(&app, "builder", &["bulk_lot.build"]).await;
+    let path = "/api/bulk-lots/options";
+    let (_, options) = call(&router, &cookie, Method::GET, path, None).await;
+    assert_eq!(options["stock_without_lot"], 0);
+
+    let app = stocked_with(&[
+        ("A-0-0-1-L3-R", "A-0-0-1-L0-R"),
+        ("A-0-0-2-L3-R", "A-0-0-2"),
+    ])
+    .await;
+    let (router, cookie) = user(&app, "builder", &["bulk_lot.build"]).await;
+    let (_, options) = call(&router, &cookie, Method::GET, path, None).await;
+    assert_eq!(options["stock_without_lot"], 4);
+    assert_eq!(
+        options["purchase_lots"],
+        json!(["L3"]),
+        "not for unlisted cards"
+    );
+    let lot = preview(&router, &cookie, &mixed_spec(4, &[], &["L0"])).await;
+    assert_eq!(line_names(&lot), ["Common 1", "Common 2"]);
+
+    let (status, body) = call(
+        &router,
+        &cookie,
+        Method::POST,
+        "/api/bulk-lots/preview",
+        Some(json!({ "spec": mixed_spec(4, &[("L0", 1)], &[]) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        body["error"]["message"],
+        "Unlisted cards need a purchase lot like L13"
+    );
+}
+
+/// A draft from before the price limits, as it lies in the database.
+#[tokio::test]
+async fn a_saved_draft_without_the_new_rules_still_opens() {
+    let app = stocked().await;
+    let (router, cookie) = user(&app, "seller", &ALL).await;
+    draft(&router, &cookie, 4).await;
+    let old = spec(4).to_string();
+    assert!(!old.contains("hit_max_price") && !old.contains("max_market_price"));
+    app.state
+        .db
+        .write(move |conn| conn.execute("UPDATE srv_bulk_lot_drafts SET spec = ?1", [old]))
+        .await
+        .unwrap();
+    let (status, view) = call(&router, &cookie, Method::GET, "/api/bulk-lots/draft", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(view["lines"].as_array().unwrap().len(), 4);
+    assert_eq!(view["spec"]["hit_max_price"], Value::Null);
+    assert_eq!(view["spec"]["max_market_price"], Value::Null);
+    replace_pile(&router, &cookie, &view["lines"][0]["pile"]).await;
+}
+
+// ── The check of the Cardmarket price ───────────────────────────────────────
+
+fn with_tracker(app: TestApp, url: &str) -> TestApp {
+    use crate::market::MarketService;
+    use check_stock_core::api::inventory_sync::InventorySyncClient;
+    app.with(|state, _| {
+        state.with_market(
+            MarketService::new(Some(InventorySyncClient::new(url)))
+                .with_cooldown(std::time::Duration::ZERO),
+        )
+    })
+}
+
+/// Loads the market data through the page's routes; the job's end state.
+async fn load_market(router: &Router, cookie: &str) -> Value {
+    let (status, body) = call(
+        router,
+        cookie,
+        Method::POST,
+        "/api/bulk-lots/market/load",
+        Some(json!({ "refresh": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    for _ in 0..500 {
+        let path = "/api/bulk-lots/market/status";
+        let (_, status) = call(router, cookie, Method::GET, path, None).await;
+        if status["job"]["state"] != "running" {
+            return status;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the load did not end");
+}
+
+fn checked_spec(size: u32) -> Value {
+    let mut spec = spec(size);
+    spec["max_market_price"] = json!(1.0);
+    spec
+}
+
+async fn try_draft(router: &Router, cookie: &str, spec: &Value) -> (StatusCode, Value) {
+    call(
+        router,
+        cookie,
+        Method::POST,
+        "/api/bulk-lots/draft",
+        Some(json!({ "spec": spec })),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn cards_worth_more_on_cardmarket_stay_out_of_the_lot_and_its_replacements() {
+    // Common 2 costs 5 € there, common 4 has no price.
+    let prices = [(1, 0.1), (2, 5.0), (3, 0.2), (5, 1.0), (6, 0.1), (7, 0.1)];
+    let tracker = crate::market::tests::fake_tracker_with(&prices).await;
+    let app = with_tracker(stocked().await, &tracker.uri());
+    let (router, cookie) = user(&app, "builder", &["bulk_lot.build"]).await;
+    let status = load_market(&router, &cookie).await;
+    assert_eq!(status["job"]["state"], "finished", "{status}");
+
+    let off = preview(&router, &cookie, &spec(6)).await;
+    assert_eq!(off["summary"]["copies"], 6);
+    assert_eq!(
+        (&off["market"], &off["market_unknown"]),
+        (&json!("off"), &json!(0))
+    );
+
+    let on = preview(&router, &cookie, &checked_spec(6)).await;
+    let names = ["Common 1", "Common 3", "Common 4", "Common 5", "Common 6"];
+    assert_eq!(line_names(&on), names);
+    assert_eq!(on["market"], "done");
+    assert_eq!(on["market_unknown"], 1, "common 4");
+    assert_eq!(on["funnel"]["market_unknown"], 2, "both of its copies");
+    assert_eq!(on["funnel"]["bottleneck"], "No repeated card names");
+    let step = on["funnel"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["label"] == "Cardmarket price ≤ €1.00")
+        .expect("a step of its own");
+    assert_eq!(step["copies"], 10);
+
+    // Three cards of the lot are swapped; common 2 never comes in.
+    let (status, mut made) = try_draft(&router, &cookie, &checked_spec(2)).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    for _ in 0..3 {
+        let result = replace_pile(&router, &cookie, &made["lines"][0]["pile"]).await;
+        assert_eq!(result["added"], 1);
+        made = result["draft"].clone();
+        assert!(!line_names(&made).contains(&"Common 2".to_string()));
+    }
+    let last = replace_pile(&router, &cookie, &made["lines"][0]["pile"]).await;
+    assert_eq!(last["added"], 0, "only common 2 is left");
+}
+
+/// Without prices the page keeps working and says so, but nothing is chosen
+/// as if the check had run.
+#[tokio::test]
+async fn without_todays_prices_no_lot_is_started_and_no_card_replaced() {
+    let failing = wiremock::MockServer::start().await;
+    for app in [
+        stocked().await,
+        with_tracker(stocked().await, &failing.uri()),
+    ] {
+        let (router, cookie) = user(&app, "builder", &["bulk_lot.build"]).await;
+        if app.state.market.is_configured() {
+            let status = load_market(&router, &cookie).await;
+            assert_eq!(status["job"]["state"], "failed", "{status}");
+        }
+        let view = preview(&router, &cookie, &checked_spec(4)).await;
+        assert_eq!(view["market"], "missing");
+        assert_eq!(view["summary"]["copies"], 4, "a preview without the check");
+        assert_eq!(view["funnel"]["market_unknown"], 0);
+        assert!(!view["funnel"].to_string().contains("Cardmarket price"));
+
+        let (status, body) = try_draft(&router, &cookie, &checked_spec(4)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "market_missing");
+        let path = "/api/bulk-lots/draft";
+        let (_, none) = call(&router, &cookie, Method::GET, path, None).await;
+        assert_eq!(none, Value::Null, "nothing saved");
+
+        // Off: as always. A lot started with the check (the prices are gone
+        // after a restart) keeps its cards.
+        let made = draft(&router, &cookie, 4).await;
+        let with_check = checked_spec(4).to_string();
+        app.state
+            .db
+            .write(move |conn| {
+                conn.execute("UPDATE srv_bulk_lot_drafts SET spec = ?1", [with_check])
+            })
+            .await
+            .unwrap();
+        let (status, body) = call(
+            &router,
+            &cookie,
+            Method::POST,
+            "/api/bulk-lots/draft/replace",
+            Some(json!({ "pile": made["lines"][0]["pile"] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "market_missing");
+        let (_, kept) = call(&router, &cookie, Method::GET, path, None).await;
+        assert_eq!(kept["lines"], made["lines"]);
+    }
+}
+
+#[tokio::test]
+async fn unlisted_cards_alone_need_no_prices() {
+    let app = stocked().await;
+    know_l13(&app).await;
+    let (router, cookie) = user(&app, "builder", &["bulk_lot.build"]).await;
+    let mut spec = mixed_spec(5, &[("L13", 5)], &[]);
+    spec["max_market_price"] = json!(1.0);
+    let (status, body) = try_draft(&router, &cookie, &spec).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+// ── Pictures ────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_token_gets_its_picture_by_the_product_id_of_its_pile() {
+    use crate::cards::tests::JPEG;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let scryfall = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/cards/cardmarket/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "x", "name": "Clue", "set": "ttst", "set_name": "Test Tokens",
+            "collector_number": "9", "rarity": "common",
+            "image_uris": { "normal": format!("{}/img/clue.jpg", scryfall.uri()) },
+        })))
+        .expect(1)
+        .mount(&scryfall)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/img/clue.jpg"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(JPEG))
+        .expect(1)
+        .mount(&scryfall)
+        .await;
+    // "T 1/9" cannot be asked for as a printing.
+    let app = stocked_with(&[("TST,1,NM", "TST,T 1/9,NM")])
+        .await
+        .with(|state, dir| {
+            state.with_cards(crate::cards::CardLookup::with_endpoints(
+                &dir.join("cache"),
+                &scryfall.uri(),
+                |url| url.starts_with("http://127.0.0.1:"),
+                std::time::Duration::ZERO,
+            ))
+        });
+    let (router, cookie) = user(&app, "builder", &["bulk_lot.build"]).await;
+    let lot = preview(&router, &cookie, &spec(1)).await;
+    let line = &lot["lines"][0];
+    assert_eq!(line["collector_number"], "T 1/9");
+    let image = line["image"].as_str().expect("a picture to ask for");
+    assert_eq!(
+        image,
+        format!("/api/bulk-lots/image/{}", line["pile"].as_str().unwrap())
+    );
+    for _ in 0..2 {
+        let (status, headers, _) =
+            send(&router, request(Method::GET, image, None, Some(&cookie))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "image/jpeg");
+    }
+
+    // Only piles of the stock: no product id, no set and number.
+    for path in [
+        "/api/bulk-lots/image/ffffffffffffffff",
+        "/api/bulk-lots/image/1",
+        "/api/bulk-lots/image/cardmarket/1",
+    ] {
+        let (status, _) = call(&router, &cookie, Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
 }

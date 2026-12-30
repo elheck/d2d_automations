@@ -48,12 +48,17 @@ impl Respond for Snapshots {
 
 /// A fake inventory_sync with the three cards.
 pub(crate) async fn fake_tracker() -> MockServer {
+    fake_tracker_with(&[RISER, FALLER, FLAT].map(|id| (id, trend(id, 0)))).await
+}
+
+/// A fake inventory_sync that knows these products and their trend.
+pub(crate) async fn fake_tracker_with(prices: &[(u64, f64)]) -> MockServer {
     let server = MockServer::start().await;
-    let latest: Vec<Value> = [RISER, FALLER, FLAT]
-        .into_iter()
-        .map(|id| {
+    let latest: Vec<Value> = prices
+        .iter()
+        .map(|(id, trend)| {
             json!({ "id_product": id, "price_date": "2026-11-15", "avg": null, "low": null,
-                    "trend": trend(id, 0), "avg1": null, "avg7": null, "avg30": null,
+                    "trend": trend, "avg1": null, "avg7": null, "avg30": null,
                     "avg_foil": null, "low_foil": null, "trend_foil": null, "avg1_foil": null,
                     "avg7_foil": null, "avg30_foil": null })
         })

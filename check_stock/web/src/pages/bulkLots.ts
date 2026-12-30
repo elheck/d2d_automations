@@ -1,6 +1,16 @@
 // Rules and texts of the Bulk Lots page (tested without rendering).
 
-import type { CardTypeKey, FoilKey, LotLine, LotStatus, OrderKey, RarityKey, UnlistedLine } from "../api/types";
+import type {
+  CardTypeKey,
+  FoilKey,
+  LotLine,
+  LotStatus,
+  OrderKey,
+  RarityKey,
+  SpecView,
+  UnlistedLine,
+} from "../api/types";
+import type { NumberRules } from "./repricing";
 
 export const RARITIES: { key: RarityKey; label: string }[] = [
   { key: "common", label: "Common" },
@@ -40,6 +50,38 @@ export const STATUS_LABELS: Record<LotStatus, string> = {
   overdue: "Awaiting import for over 7 days",
   done: "Done",
 };
+
+/** The limits of the number fields, as the server checks them (`SpecView::to_spec`). */
+export const LIMITS = {
+  size: { min: 1, max: 1000, integer: true },
+  unlisted: { min: 1, max: 1000, integer: true },
+  price: { min: 0, max: 10_000 },
+  marketPrice: { min: 0, max: 10_000 },
+  hits: { min: 0, max: 1000, integer: true },
+  hitPrice: { min: 0, max: 100_000 },
+  hitMaxPrice: { min: 0, max: 100_000, optional: true },
+  age: { min: 0, max: 3650, integer: true },
+  copiesPerName: { min: 1, max: 1000, integer: true },
+} satisfies Record<string, NumberRules>;
+
+/** The amount (euros) the check of the Cardmarket price starts with. */
+export const DEFAULT_MARKET_LIMIT = 1;
+
+/** How the lot filter names stock that belongs to no purchase lot. */
+export const NO_PURCHASE_LOT = "L0";
+
+/** The label of a purchase lot in the filter. */
+export function lotFilterLabel(lot: string): string {
+  return lot === NO_PURCHASE_LOT ? `No purchase lot (${lot})` : lot;
+}
+
+/**
+ * Whether cards that may go in as ordinary ones count as hits, because hits do
+ * not start above the maximum price per card.
+ */
+export function ordinaryCardsAreHits(spec: SpecView): boolean {
+  return spec.hits > 0 && spec.hit_min_price <= spec.max_price;
+}
 
 /** A price typed with comma or point; `null` when it is not one (0–100,000). */
 export function parsePrice(text: string): number | null {

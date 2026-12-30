@@ -4,10 +4,11 @@
 // is booked as revenue, the cards are reserved until the next import, and
 // the TCG Powertools CSV downloads), and manage recorded lots. A lot may
 // also hold cards that were never in the inventory ("unlisted", counted per
-// purchase lot): they need no picking and no CSV line.
+// purchase lot): they need no picking and no CSV line. The rules and a typed
+// lot name are kept while the page is open, whatever tab is shown.
 
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   can,
   downloadBulkCsv,
@@ -23,13 +24,15 @@ import {
   useLoadBulkTypes,
   useMakeBulkDraft,
   useManageBulkLot,
+  useMarketStatus,
   useMe,
   useReplaceBulkPile,
 } from "../api/queries";
 import type { BulkLotView, BulkOptions, BulkPreview, DraftView, LotLine, SpecView, UnlistedLine } from "../api/types";
-import { Chip, Field, RuleGroup, Stat } from "../components/Controls";
+import { Chip, Field, NumField, RuleGroup, Stat } from "../components/Controls";
 import { ErrorMessage } from "../components/ErrorMessage";
 import { JobProgress } from "../components/JobProgress";
+import { MarketPanel } from "../components/MarketPanel";
 import { Modal } from "../components/Modal";
 import { formatCount, formatEuro } from "../format";
 import { markSeen } from "../inventoryVersion";
@@ -39,9 +42,14 @@ import { saveDownload } from "./buyHelper";
 import {
   CARD_TYPES,
   daysText,
+  DEFAULT_MARKET_LIMIT,
   FOILS,
+  LIMITS,
+  lotFilterLabel,
   newUnlistedLine,
+  NO_PURCHASE_LOT,
   ORDERS,
+  ordinaryCardsAreHits,
   parsePrice,
   pickedTotals,
   RARITIES,
@@ -58,6 +66,9 @@ export function BulkLotsPage() {
   const options = useBulkOptions();
   const draft = useBulkDraft();
   const [tab, setTab] = useState<Tab>("choose");
+  // Null: still the default rules / the suggested name.
+  const [rules, setRules] = useState<SpecView | null>(null);
+  const [lotName, setLotName] = useState<string | null>(null);
   const hasDraft = Boolean(draft.data);
 
   return (
@@ -91,10 +102,25 @@ export function BulkLotsPage() {
         </p>
       )}
       {tab === "choose" && options.data?.source && (
-        <Choose options={options.data} hasDraft={hasDraft} onStart={() => setTab("pick")} />
+        <Choose
+          options={options.data}
+          spec={rules ?? options.data.default_spec}
+          onChange={setRules}
+          hasDraft={hasDraft}
+          onStart={() => {
+            setLotName(null);
+            setTab("pick");
+          }}
+        />
       )}
       {tab === "pick" && draft.data && (
-        <Pick draft={draft.data} options={options.data} onFinished={() => setTab("history")} />
+        <Pick
+          draft={draft.data}
+          options={options.data}
+          lotName={lotName}
+          onNameChange={setLotName}
+          onFinished={() => setTab("history")}
+        />
       )}
       {tab === "history" && <History />}
     </section>
@@ -103,32 +129,25 @@ export function BulkLotsPage() {
 
 // ── 1. Choose ──────────────────────────────────────────────────────────────
 
-/** A number input with a unit after it. */
-function NumberInput({
-  id,
-  value,
-  onChange,
-  unit,
-  step,
-}: {
-  id: string;
-  value: number;
-  onChange: (value: number) => void;
-  unit?: string;
-  step?: string;
-}) {
+const MARKET = "/api/bulk-lots/market";
+
+/**
+ * Today's Cardmarket prices for the price check: loaded while this is shown.
+ * The preview is asked for again when a load ends.
+ */
+function MarketPrices() {
+  const status = useMarketStatus(MARKET);
+  const queryClient = useQueryClient();
+  const state = status.data?.job.state;
+  const version = status.data?.loaded?.version;
+  useEffect(() => {
+    if (state !== undefined && state !== "running") void queryClient.invalidateQueries({ queryKey: ["bulk-preview"] });
+  }, [state, version, queryClient]);
   return (
-    <span className="unit-input">
-      <input
-        id={id}
-        type="number"
-        min={0}
-        step={step ?? "1"}
-        value={Number.isFinite(value) ? value : ""}
-        onChange={(e) => onChange(e.target.value === "" ? Number.NaN : Number(e.target.value))}
-      />
-      {unit && <span className="unit-input__unit">{unit}</span>}
-    </span>
+    <>
+      <ErrorMessage error={status.error} />
+      {status.data && <MarketPanel base={MARKET} status={status.data} />}
+    </>
   );
 }
 
@@ -161,6 +180,15 @@ function Funnel({ preview: p }: { preview: BulkPreview }) {
       {p.funnel.reserved > 0 && (
         <p className="muted small">
           {formatCount(p.funnel.reserved)} copies are reserved for lots awaiting their import.
+        </p>
+      )}
+      {p.funnel.market_unknown > 0 && (
+        <p className="muted small">
+          {formatCount(p.funnel.market_unknown)}{" "}
+          {p.funnel.market_unknown === 1
+            ? "copy has no Cardmarket price and stays"
+            : "copies have no Cardmarket price and stay"}{" "}
+          in unchecked, {formatCount(p.market_unknown)} of them in this lot.
         </p>
       )}
     </section>
@@ -206,10 +234,14 @@ function UnlistedLines({
                 </option>
               ))}
           </select>
-          <NumberInput
+          {/* The key: invalid text must not move to another line when one is removed. */}
+          <NumField
+            key={lines.length}
             id={`bulk-unlisted-${i}`}
+            label={`Unlisted cards from ${l.lot}`}
             value={l.copies}
-            onChange={(v) => set(i, { copies: v })}
+            rules={LIMITS.unlisted}
+            onChange={(v) => v !== null && set(i, { copies: v })}
             unit="cards"
           />
           <button
@@ -238,15 +270,29 @@ function UnlistedLines({
   );
 }
 
-function Choose({ options, hasDraft, onStart }: { options: BulkOptions; hasDraft: boolean; onStart: () => void }) {
-  const [spec, setSpec] = useState<SpecView>(options.default_spec);
+function Choose({
+  options,
+  spec,
+  onChange,
+  hasDraft,
+  onStart,
+}: {
+  options: BulkOptions;
+  spec: SpecView;
+  onChange: (spec: SpecView) => void;
+  hasDraft: boolean;
+  onStart: () => void;
+}) {
+  // Counts the presets taken, as a key of the groups with number fields: they
+  // show the new numbers also where invalid text stood.
+  const [preset, setPreset] = useState(0);
   const debounced = useDebounced(spec, 400);
   const preview = useBulkPreview(debounced);
   const types = useBulkTypes();
   const loadTypes = useLoadBulkTypes();
   const make = useMakeBulkDraft();
   const queryClient = useQueryClient();
-  const update = (change: Partial<SpecView>) => setSpec((s) => ({ ...s, ...change }));
+  const update = (change: Partial<SpecView>) => onChange({ ...spec, ...change });
   const toggle = <T,>(list: T[], value: T) =>
     list.includes(value) ? list.filter((v) => v !== value) : [...list, value];
   const p = preview.data;
@@ -254,6 +300,11 @@ function Choose({ options, hasDraft, onStart }: { options: BulkOptions; hasDraft
   // Rarities and basic lands do not apply to tokens; the choices are kept for
   // when another card type is picked again.
   const tokensOnly = spec.card_type === "token";
+  const lots = options.stock_without_lot > 0 ? [...options.purchase_lots, NO_PURCHASE_LOT] : options.purchase_lots;
+  const anyLot = spec.purchase_lots.length === 0;
+  const checksMarket = spec.max_market_price !== null;
+  // The preview shown while a new one is on its way may be without hits.
+  const hitPool = p && debounced.hits > 0 && !preview.isPlaceholderData ? p.funnel.hit_pool : null;
 
   // When a type lookup ends, the preview has new cards to show: one that
   // stopped early keeps the types it got.
@@ -275,19 +326,21 @@ function Choose({ options, hasDraft, onStart }: { options: BulkOptions; hasDraft
                   key={preset.label}
                   type="button"
                   className="button button--small"
-                  onClick={() =>
-                    setSpec((s) => ({
+                  onClick={() => {
+                    setPreset((n) => n + 1);
+                    onChange({
                       ...preset.spec,
-                      unlisted: s.unlisted,
-                      purchase_lots: s.purchase_lots,
-                      excluded_conditions: s.excluded_conditions,
-                      excluded_languages: s.excluded_languages,
-                      foil: s.foil,
-                      min_age_days: s.min_age_days,
-                      order: s.order,
-                      seed: s.seed,
-                    }))
-                  }
+                      unlisted: spec.unlisted,
+                      purchase_lots: spec.purchase_lots,
+                      excluded_conditions: spec.excluded_conditions,
+                      excluded_languages: spec.excluded_languages,
+                      foil: spec.foil,
+                      max_market_price: spec.max_market_price,
+                      min_age_days: spec.min_age_days,
+                      order: spec.order,
+                      seed: spec.seed,
+                    });
+                  }}
                 >
                   {preset.label}
                 </button>
@@ -295,20 +348,35 @@ function Choose({ options, hasDraft, onStart }: { options: BulkOptions; hasDraft
             </div>
           </RuleGroup>
 
-          <RuleGroup title="Lot">
-            <Field label="Cards in the lot" htmlFor="bulk-size" hint="Unlisted cards included.">
-              <NumberInput id="bulk-size" value={spec.size} onChange={(v) => update({ size: v })} unit="cards" />
+          <RuleGroup key={`lot-${preset}`} title="Lot">
+            <Field label="Cards in the lot" htmlFor="bulk-size" hint="1 to 1,000, unlisted cards included.">
+              <NumField
+                id="bulk-size"
+                value={spec.size}
+                rules={LIMITS.size}
+                onChange={(v) => v !== null && update({ size: v })}
+                unit="cards"
+              />
             </Field>
-            {options.purchase_lots.length > 0 && (
-              <Field label="Stock only from purchase lots" hint="None highlighted = any lot.">
+            {lots.length > 0 && (
+              <Field label="Stock only from purchase lots">
                 <div className="chip-row">
-                  {options.purchase_lots.map((lot) => (
+                  <Chip on={anyLot} neutral onClick={() => update({ purchase_lots: [] })}>
+                    Any
+                  </Chip>
+                  {lots.map((lot) => (
                     <Chip
                       key={lot}
                       on={spec.purchase_lots.includes(lot)}
+                      neutral={anyLot}
                       onClick={() => update({ purchase_lots: toggle(spec.purchase_lots, lot) })}
+                      title={
+                        lot === NO_PURCHASE_LOT
+                          ? `${formatCount(options.stock_without_lot)} in stock belong to no purchase lot`
+                          : undefined
+                      }
                     >
-                      {lot}
+                      {lotFilterLabel(lot)}
                     </Chip>
                   ))}
                 </div>
@@ -413,33 +481,87 @@ function Choose({ options, hasDraft, onStart }: { options: BulkOptions; hasDraft
             )}
           </RuleGroup>
 
-          <RuleGroup title="Value">
-            <div className="rule-row">
-              <Field label="Max per card" htmlFor="bulk-max-price">
-                <NumberInput
-                  id="bulk-max-price"
-                  step="0.01"
-                  value={spec.max_price}
-                  onChange={(v) => update({ max_price: v })}
+          <RuleGroup key={`value-${preset}`} title="Value">
+            <Field label="Max per card" htmlFor="bulk-max-price" hint="Your listed price. Hits may cost more.">
+              <NumField
+                id="bulk-max-price"
+                value={spec.max_price}
+                rules={LIMITS.price}
+                onChange={(v) => v !== null && update({ max_price: v })}
+                unit="€"
+              />
+            </Field>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={checksMarket}
+                onChange={(e) => update({ max_market_price: e.target.checked ? DEFAULT_MARKET_LIMIT : null })}
+              />
+              <span>Check the current Cardmarket price</span>
+            </label>
+            {checksMarket && (
+              <Field
+                label="Max Cardmarket price"
+                htmlFor="bulk-market-price"
+                hint="Cards whose price trend there is higher stay out, hits included. Foils count by their foil price. Cards without a price stay in."
+              >
+                <NumField
+                  id="bulk-market-price"
+                  value={spec.max_market_price}
+                  rules={LIMITS.marketPrice}
+                  onChange={(v) => v !== null && update({ max_market_price: v })}
                   unit="€"
                 />
               </Field>
+            )}
+          </RuleGroup>
+
+          <RuleGroup key={`hits-${preset}`} title="Hits">
+            <div className="rule-row">
               <Field label="Guaranteed hits" htmlFor="bulk-hits">
-                <NumberInput id="bulk-hits" value={spec.hits} onChange={(v) => update({ hits: v })} unit="cards" />
+                <NumField
+                  id="bulk-hits"
+                  value={spec.hits}
+                  rules={LIMITS.hits}
+                  onChange={(v) => v !== null && update({ hits: v })}
+                  unit="cards"
+                />
               </Field>
               <Field label="Hit worth at least" htmlFor="bulk-hit-price">
-                <NumberInput
+                <NumField
                   id="bulk-hit-price"
-                  step="0.01"
                   value={spec.hit_min_price}
-                  onChange={(v) => update({ hit_min_price: v })}
+                  rules={LIMITS.hitPrice}
+                  onChange={(v) => v !== null && update({ hit_min_price: v })}
+                  unit="€"
+                />
+              </Field>
+              <Field label="Hit worth at most" htmlFor="bulk-hit-max-price" hint="Empty = no limit.">
+                <NumField
+                  id="bulk-hit-max-price"
+                  value={spec.hit_max_price}
+                  rules={LIMITS.hitMaxPrice}
+                  onChange={(v) => update({ hit_max_price: v })}
                   unit="€"
                 />
               </Field>
             </div>
+            <p className="rule-field__hint">
+              The cheapest cards in this price range go in as hits.{" "}
+              {tokensOnly ? "They are tokens, too, and all" : "The chosen rarities and all"} other rules apply to them
+              too, only “Max per card” does not.
+              {hitPool !== null &&
+                ` ${formatCount(hitPool)} ${hitPool === 1 ? "copy in stock qualifies as a hit" : "copies in stock qualify as hits"}.`}
+            </p>
+            {ordinaryCardsAreHits(spec) && (
+              <p className="notice notice--warning">
+                The minimum of {formatEuro(spec.hit_min_price)} is not above the maximum of {formatEuro(spec.max_price)}{" "}
+                per card: ordinary cards count as hits, too.
+              </p>
+            )}
           </RuleGroup>
 
-          <RuleGroup title="Selection">
+          <RuleGroup key={`selection-${preset}`} title="Selection">
             <Field label="Order" htmlFor="bulk-order">
               <select
                 id="bulk-order"
@@ -456,18 +578,20 @@ function Choose({ options, hasDraft, onStart }: { options: BulkOptions; hasDraft
             </Field>
             <div className="rule-row">
               <Field label="In stock at least" htmlFor="bulk-age" hint="Counted from the first import with the card.">
-                <NumberInput
+                <NumField
                   id="bulk-age"
                   value={spec.min_age_days}
-                  onChange={(v) => update({ min_age_days: v })}
+                  rules={LIMITS.age}
+                  onChange={(v) => v !== null && update({ min_age_days: v })}
                   unit="days"
                 />
               </Field>
               <Field label="Copies per name" htmlFor="bulk-per-name" hint="1 = no repeated card names.">
-                <NumberInput
+                <NumField
                   id="bulk-per-name"
                   value={spec.max_copies_per_name}
-                  onChange={(v) => update({ max_copies_per_name: v })}
+                  rules={LIMITS.copiesPerName}
+                  onChange={(v) => v !== null && update({ max_copies_per_name: v })}
                 />
               </Field>
             </div>
@@ -482,6 +606,7 @@ function Choose({ options, hasDraft, onStart }: { options: BulkOptions; hasDraft
         </section>
 
         <div className="bulk-result">
+          {checksMarket && <MarketPrices />}
           <ErrorMessage error={preview.error} />
           {p && (
             <>
@@ -519,6 +644,15 @@ function Choose({ options, hasDraft, onStart }: { options: BulkOptions; hasDraft
                 )}
               </div>
               {preview.isFetching && <p className="muted small">Updating…</p>}
+
+              {p.market === "missing" && (
+                <div className="notice notice--warning">
+                  <p>
+                    <strong>The Cardmarket check has not run.</strong> It needs today’s prices for the whole stock. This
+                    lot is chosen without it: you can start picking once the prices are loaded, or without the check.
+                  </p>
+                </div>
+              )}
 
               {p.types_needed > 0 && (
                 <div className="notice notice--warning">
@@ -562,6 +696,7 @@ function Choose({ options, hasDraft, onStart }: { options: BulkOptions; hasDraft
                   className="button button--primary"
                   disabled={
                     (p.summary.copies === 0 && !(p.size === 0 && p.unlisted > 0)) ||
+                    (p.market === "missing" && p.size > 0) ||
                     make.isPending ||
                     preview.isFetching
                   }
@@ -636,12 +771,28 @@ function LinesTable({ lines }: { lines: LotLine[] }) {
 
 // ── 2. Pick + finish ───────────────────────────────────────────────────────
 
-function Pick({ draft, options, onFinished }: { draft: DraftView; options?: BulkOptions; onFinished: () => void }) {
+function Pick({
+  draft,
+  options,
+  lotName,
+  onNameChange,
+  onFinished,
+}: {
+  draft: DraftView;
+  options?: BulkOptions;
+  /** The name typed for this lot; null for the suggested one. */
+  lotName: string | null;
+  onNameChange: (name: string) => void;
+  onFinished: () => void;
+}) {
   const { data: me } = useMe();
   const picked = useBulkPicked();
   const replace = useReplaceBulkPile();
   const drop = useDropBulkDraft();
   const [finishing, setFinishing] = useState(false);
+  // Stable: the dialog takes the focus back whenever its `onClose` changes, and
+  // typing a name renders this again.
+  const closeFinish = useCallback(() => setFinishing(false), []);
   const [confirmDrop, setConfirmDrop] = useState(false);
   const [showPicked, setShowPicked] = useState(true);
   const t = pickedTotals(draft.lines);
@@ -708,6 +859,15 @@ function Pick({ draft, options, onFinished }: { draft: DraftView; options?: Bulk
         </div>
       </div>
       <ErrorMessage error={picked.error ?? replace.error ?? drop.error} />
+      {draft.spec.max_market_price !== null && (
+        <>
+          <p className="muted small">
+            Replacements cost at most {formatEuro(draft.spec.max_market_price)} on Cardmarket, as you chose. That needs
+            today’s prices:
+          </p>
+          <MarketPrices />
+        </>
+      )}
       <div className="move-tiles">
         {shown.map((l) => (
           <PickTile
@@ -723,7 +883,9 @@ function Pick({ draft, options, onFinished }: { draft: DraftView; options?: Bulk
         <FinishDialog
           draft={draft}
           maxPrice={options?.max_lot_price ?? 100_000}
-          onClose={() => setFinishing(false)}
+          typedName={lotName}
+          onNameChange={onNameChange}
+          onClose={closeFinish}
           onFinished={() => {
             setFinishing(false);
             onFinished();
@@ -810,22 +972,26 @@ function PickTile({
 function FinishDialog({
   draft,
   maxPrice,
+  typedName,
+  onNameChange,
   onClose,
   onFinished,
 }: {
   draft: DraftView;
   maxPrice: number;
+  typedName: string | null;
+  onNameChange: (name: string) => void;
   onClose: () => void;
   onFinished: () => void;
 }) {
   const finish = useFinishBulkLot();
   const queryClient = useQueryClient();
-  const [name, setName] = useState(draft.default_name);
   const [priceText, setPriceText] = useState("");
   const price = parsePrice(priceText);
   const t = pickedTotals(draft.lines);
   const unlisted = unlistedTotal(draft.spec.unlisted);
   const total = t.copies + unlisted;
+  const name = typedName ?? `${total} ${draft.cards_label}`;
   const withCsv = t.copies > 0;
   const valid = name.trim().length > 0 && price !== null && price <= maxPrice;
 
@@ -851,7 +1017,7 @@ function FinishDialog({
       >
         <label className="field">
           <span>Name</span>
-          <input value={name} maxLength={120} onChange={(e) => setName(e.target.value)} />
+          <input value={name} maxLength={120} onChange={(e) => onNameChange(e.target.value)} />
         </label>
         <label className="field">
           <span>Price the lot sells for (€)</span>

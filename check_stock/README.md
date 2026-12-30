@@ -63,10 +63,12 @@ time of the data they use.
   lot such as "100 commons", "100 non-basic lands" or "100 tokens".
   1. **Choose cards:** start from a preset or set the rules (size, rarity,
      card type, basic lands, finish, condition, language, max price per
-     card, minimum time in stock, copies per card name, optional guaranteed
-     hits). By default the lot comes from the most compact run of
-     neighbouring bins that can fill it. Equally good cards are drawn at
-     random, never by name, and "Shuffle again" draws a different mix. A
+     card, minimum time in stock, copies per card name). The rules stay while
+     the page is open. By default the lot comes from the most compact run of
+     neighbouring bins that can fill it; "Shuffle again" moves to the next
+     run that is about as compact (at most twice the walk), when there is
+     one. In the other orders it draws a different mix: equally good cards
+     are drawn at random, never by name. A
      funnel names the rule that limits a lot that comes up short. Card
      types come from Scryfall and are cached. **Tokens** need no Scryfall:
      the card type "Tokens" (or the preset "100 tokens") takes only real
@@ -76,14 +78,26 @@ time of the data they use.
      from a purchase lot that were never put into the inventory (e.g. 70
      tokens from L13) are added as a count per purchase lot; the stock then
      fills only the rest of the lot. A filter takes the stock from chosen
-     purchase lots only.
+     purchase lots only, or from the stock without a purchase lot (`L0`).
+     **Guaranteed hits:** a number of cards worth at least an amount, and
+     at most another one if you set it. They are always the cheapest in that
+     range and follow the rarities and all other rules except the max price
+     per card; the page shows how many copies qualify. **Cardmarket check**
+     (off by default): leaves out cards, hits included, whose current
+     Cardmarket price (trend, foils by the foil trend) is above an amount.
+     It needs the price tracker: without today's prices no lot is started
+     and no card replaced with it. Cards without a price stay in and are
+     counted.
   2. **Pick:** a picture list in shelf order. "Replace" swaps a card you
      can't find for the next match. Every pile is listed once; more copies
      of a pile already in the lot come in only when nothing else matches,
-     and that card then asks to be picked again.
+     and that card then asks to be picked again. Tokens whose Cardmarket
+     id Scryfall does not know have no picture (most two-sided ones,
+     "A // B").
   3. **Finish:** checks again that no other lot or discard took the copies,
      takes a backup, records the lot and keeps its TCG Powertools CSV
-     (negative quantities) to download again.
+     (negative quantities) to download again. The suggested name counts the
+     cards really in the lot (picked and unlisted ones).
 
   The lot price counts as that day's revenue, split evenly across its cards,
   unlisted ones included, each crediting its purchase lot (a stock card the

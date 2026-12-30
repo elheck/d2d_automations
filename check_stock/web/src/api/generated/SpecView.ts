@@ -19,7 +19,8 @@ size: number,
  */
 unlisted: Array<UnlistedLine>, 
 /**
- * Only stock from these purchase lots; empty = any.
+ * Only stock from these purchase lots; empty = any. `L0` stands for
+ * stock without a purchase lot.
  */
 purchase_lots: Array<string>, 
 /**
@@ -39,6 +40,12 @@ excluded_languages: Array<string>,
  */
 max_price: number, 
 /**
+ * Skip cards (hits included) whose current Cardmarket price is above
+ * this (euros); `null` = no check. (Missing in drafts saved before
+ * 2026-12-30.)
+ */
+max_market_price: number | null, 
+/**
  * Listed at least this many days.
  */
 min_age_days: number, 
@@ -49,8 +56,15 @@ max_copies_per_name: number,
 /**
  * Guaranteed copies worth at least `hit_min_price` each.
  */
-hits: number, hit_min_price: number, order: OrderKey, 
+hits: number, hit_min_price: number, 
 /**
- * Different seeds draw a different mix among equally good cards.
+ * Hits cost at most this much each (euros); `null` = no limit. (Missing
+ * in drafts saved before 2026-12-30.)
+ */
+hit_max_price: number | null, order: OrderKey, 
+/**
+ * Different seeds draw a different mix among equally good cards; in the
+ * order `nearby`, 1 is the most compact stretch of bins and the next
+ * seeds move to other compact ones.
  */
 seed: number, };

@@ -9,7 +9,7 @@
 
 use super::{Access, Api, ApiQuery};
 use crate::app::AppState;
-use crate::cards::LookupError;
+use crate::cards::{ImageKind, LookupError};
 use crate::http::ApiError;
 use crate::permissions::Permission;
 use axum::extract::{Path, State};
@@ -285,7 +285,8 @@ async fn cardmarket_prices(state: &AppState, cardmarket_id: Option<u64>) -> Pric
     }
 }
 
-/// Also the image route of the bin move lists (`api/bins.rs`).
+/// Also the image route of the bin move lists (`api/bins.rs`) and of picking
+/// (`api/picking.rs`).
 pub(super) async fn image(
     State(state): State<AppState>,
     Path((set_code, collector_number)): Path<(String, String)>,
@@ -295,11 +296,14 @@ pub(super) async fn image(
     if !ImageCache::is_safe_key(&set_code, &collector_number) {
         return Err(invalid_input());
     }
-    let (bytes, kind) = state
-        .cards
-        .image(&set_code, &collector_number)
-        .await
-        .map_err(lookup_error)?;
+    image_response(state.cards.image(&set_code, &collector_number).await)
+}
+
+/// A card image for the browser, or why there is none.
+pub(super) fn image_response(
+    image: Result<(Vec<u8>, ImageKind), LookupError>,
+) -> Result<Response, ApiError> {
+    let (bytes, kind) = image.map_err(lookup_error)?;
     let cache_control = HeaderValue::from_str(&format!("private, max-age={IMAGE_MAX_AGE_SECS}"))
         .map_err(|_| ApiError::internal())?;
     Ok((
